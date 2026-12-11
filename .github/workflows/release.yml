@@ -59,8 +59,8 @@ jobs:
         run: |
           mkdir -p release
           cp target/${{ matrix.target }}/release/${{ matrix.artifact_name }} release/
-          cp data/nm-openvpn-sso-service.name release/
-          cp data/org.freedesktop.NetworkManager.openvpn-sso.conf release/
+          # install.sh reads the data files from data/ next to it
+          cp -r data release/
           cp install.sh release/
           cp uninstall.sh release/
           cp LICENSE release/
