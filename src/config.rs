@@ -7,7 +7,8 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use zbus::OwnedVariant;
+use tracing::{debug, warn};
+use zbus::{OwnedVariant, Variant};
 
 /// VPN connection settings extracted from NetworkManager
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -53,6 +54,93 @@ pub struct ConnectionConfig {
     pub remote_cert_tls: Option<String>,
     /// Connection type: tls, password, etc. (from vpn.data "connection-type")
     pub connection_type: Option<String>,
+    /// Further NetworkManager-openvpn settings, as OpenVPN arguments (see
+    /// `NM_OPTIONS`)
+    pub nm_options: Vec<String>,
+}
+
+/// How a NetworkManager-openvpn `vpn.data` key maps to an OpenVPN option.
+enum NmOption {
+    /// `--flag <value>`
+    Value(&'static str),
+    /// `--flag` when the value is "yes"
+    Flag(&'static str),
+}
+
+/// NetworkManager-openvpn keys passed on to OpenVPN in addition to the
+/// dedicated fields above, in the order given here.
+const NM_OPTIONS: &[(&str, NmOption)] = &[
+    ("tls-crypt", NmOption::Value("--tls-crypt")),
+    ("tls-crypt-v2", NmOption::Value("--tls-crypt-v2")),
+    ("tls-cipher", NmOption::Value("--tls-cipher")),
+    ("tls-version-min", NmOption::Value("--tls-version-min")),
+    ("tls-version-max", NmOption::Value("--tls-version-max")),
+    ("data-ciphers", NmOption::Value("--data-ciphers")),
+    (
+        "data-ciphers-fallback",
+        NmOption::Value("--data-ciphers-fallback"),
+    ),
+    ("crl-verify-file", NmOption::Value("--crl-verify")),
+    ("extra-certs", NmOption::Value("--extra-certs")),
+    ("dev-type", NmOption::Value("--dev-type")),
+    ("tunnel-mtu", NmOption::Value("--tun-mtu")),
+    ("fragment-size", NmOption::Value("--fragment")),
+    ("reneg-seconds", NmOption::Value("--reneg-sec")),
+    ("ping", NmOption::Value("--ping")),
+    ("ping-exit", NmOption::Value("--ping-exit")),
+    ("ping-restart", NmOption::Value("--ping-restart")),
+    ("float", NmOption::Flag("--float")),
+    ("remote-random", NmOption::Flag("--remote-random")),
+];
+
+/// One entry of NetworkManager-openvpn's `remote` list: "host",
+/// "host:port", "host:port:proto", with IPv6 addresses in brackets.
+#[derive(Debug, PartialEq, Eq)]
+struct Remote<'a> {
+    host: &'a str,
+    port: Option<&'a str>,
+    proto: Option<&'a str>,
+}
+
+/// Parse NetworkManager-openvpn's `remote` value: entries separated by
+/// commas and/or spaces.
+fn parse_remotes(value: &str) -> Vec<Remote<'_>> {
+    value
+        .split([',', ' '])
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            let (host, rest) = if let Some(bracketed) = entry.strip_prefix('[') {
+                match bracketed.split_once(']') {
+                    Some((host, rest)) => (host, rest.strip_prefix(':').unwrap_or(rest)),
+                    None => (entry, ""),
+                }
+            } else if entry.matches(':').count() > 2 {
+                // A bare IPv6 address
+                (entry, "")
+            } else {
+                entry.split_once(':').unwrap_or((entry, ""))
+            };
+            let (port, proto) = rest.split_once(':').unwrap_or((rest, ""));
+            Remote {
+                host,
+                port: Some(port).filter(|p| !p.is_empty()),
+                proto: Some(proto).filter(|p| !p.is_empty()),
+            }
+        })
+        .collect()
+}
+
+/// Split NetworkManager's "verify-x509-name" ("type:name") into OpenVPN's
+/// `--verify-x509-name name type`.
+fn verify_x509_name_args(value: &str) -> Vec<String> {
+    match value.split_once(':') {
+        Some((kind @ ("subject" | "name" | "name-prefix"), name)) => vec![
+            "--verify-x509-name".to_string(),
+            name.to_string(),
+            kind.to_string(),
+        ],
+        _ => vec!["--verify-x509-name".to_string(), value.to_string()],
+    }
 }
 
 impl ConnectionConfig {
@@ -100,7 +188,32 @@ impl ConnectionConfig {
 
         let remote = vpn_data.get("remote").cloned();
         let port = vpn_data.get("port").and_then(|p| p.parse().ok());
-        let protocol = vpn_data.get("proto").cloned();
+        // "proto" is this plugin's own key; NetworkManager-openvpn stores TCP
+        // as "proto-tcp" = "yes".
+        let protocol = vpn_data.get("proto").cloned().or_else(|| {
+            (vpn_data.get("proto-tcp").map(String::as_str) == Some("yes"))
+                .then(|| "tcp-client".to_string())
+        });
+
+        let mut nm_options = Vec::new();
+        for (key, option) in NM_OPTIONS {
+            let Some(value) = vpn_data.get(*key) else {
+                continue;
+            };
+            match option {
+                NmOption::Value(flag) => {
+                    nm_options.extend([flag.to_string(), value.clone()]);
+                }
+                NmOption::Flag(flag) => {
+                    if value == "yes" {
+                        nm_options.push(flag.to_string());
+                    }
+                }
+            }
+        }
+        if let Some(value) = vpn_data.get("verify-x509-name") {
+            nm_options.extend(verify_x509_name_args(value));
+        }
         let username = vpn_data.get("username").cloned();
 
         // Get secrets section for password
@@ -127,6 +240,7 @@ impl ConnectionConfig {
             dev,
             remote_cert_tls,
             connection_type,
+            nm_options,
         })
     }
 
@@ -135,7 +249,11 @@ impl ConnectionConfig {
         let mut args = Vec::new();
 
         if let Some(ref config_path) = self.config_path {
-            // .ovpn file mode: use --config
+            // .ovpn file mode: use --config. Files named in it (ca, cert, ...)
+            // are usually relative to its folder, so run OpenVPN from there.
+            if let Some(dir) = config_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                args.extend(["--cd".to_string(), dir.to_string_lossy().to_string()]);
+            }
             args.extend([
                 "--config".to_string(),
                 config_path.to_string_lossy().to_string(),
@@ -178,6 +296,7 @@ impl ConnectionConfig {
             if let Some(ref remote_cert_tls) = self.remote_cert_tls {
                 args.extend(["--remote-cert-tls".to_string(), remote_cert_tls.clone()]);
             }
+            args.extend(self.nm_options.iter().cloned());
         }
 
         // Common: management interface
@@ -209,11 +328,14 @@ impl ConnectionConfig {
 
         // Common: apply overrides
         if let Some(ref remote) = self.remote {
-            // NM stores remote as "host:port" — split for OpenVPN's --remote host [port]
-            if let Some((host, port)) = remote.rsplit_once(':') {
-                args.extend(["--remote".to_string(), host.to_string(), port.to_string()]);
-            } else {
-                args.extend(["--remote".to_string(), remote.clone()]);
+            for entry in parse_remotes(remote) {
+                args.extend(["--remote".to_string(), entry.host.to_string()]);
+                if let Some(port) = entry.port {
+                    args.push(port.to_string());
+                    if let Some(proto) = entry.proto {
+                        args.push(proto.to_string());
+                    }
+                }
             }
         }
 
@@ -232,79 +354,34 @@ impl ConnectionConfig {
 }
 
 fn get_string(dict: &HashMap<String, OwnedVariant>, key: &str) -> Result<String> {
-    dict.get(key)
-        .ok_or_else(|| anyhow!("Missing key: {}", key))
-        .and_then(|v| {
-            // Try to extract string from the variant value
-            // zvariant stores strings as Str or String types
-            let s = v.to_string();
-            // Remove quotes if present (zvariant's Display adds them)
-            let trimmed = s.trim_matches('"');
-            if !trimmed.is_empty() {
-                Ok(trimmed.to_string())
-            } else {
-                Err(anyhow!("Key {} is not a string or is empty", key))
-            }
-        })
+    let value = dict
+        .get(key)
+        .ok_or_else(|| anyhow!("Missing key: {}", key))?;
+    match &**value {
+        Variant::Str(s) if !s.is_empty() => Ok(s.to_string()),
+        _ => Err(anyhow!("Key {} is not a string or is empty", key)),
+    }
 }
 
+/// Read an a{ss} dictionary such as vpn.data or vpn.secrets. Values are not
+/// logged: vpn.secrets holds the password.
 fn get_string_dict(
     dict: &HashMap<String, OwnedVariant>,
     key: &str,
 ) -> Option<HashMap<String, String>> {
-    use tracing::info;
-    use zbus::Variant;
-
-    dict.get(key).and_then(|v| {
-        let mut result = HashMap::new();
-
-        // Log the raw value for debugging
-        info!(
-            "Parsing vpn.data key '{}', raw value type: {:?}",
-            key,
-            v.value_signature()
-        );
-
-        // Try to access as Dict<String, String> using Variant
-        let value: Variant = v.clone().into();
-        info!("Converted to Variant variant: {:?}", value);
-
-        // Try as Dict
-        if let Variant::Dict(dict_val) = &value {
-            for (k, v_inner) in dict_val.iter() {
-                // k and v_inner are &Variant
-                if let (Variant::Str(key_str), Variant::Str(val_str)) = (k, v_inner) {
-                    result.insert(key_str.to_string(), val_str.to_string());
-                }
-            }
-        }
-
-        // Fallback: try parsing from string representation
-        if result.is_empty() {
-            let s = v.to_string();
-            info!("Trying string parse from: {}", s);
-
-            // Format from NetworkManager is often "key = value, key2 = value2"
-            // when converted to string
-            for pair in s.split(", ") {
-                if let Some((k, val)) = pair.split_once(" = ") {
-                    let k = k.trim().trim_matches('"');
-                    let val = val.trim().trim_matches('"');
-                    if !k.is_empty() && !val.is_empty() {
-                        result.insert(k.to_string(), val.to_string());
-                    }
-                }
-            }
-        }
-
-        info!("Parsed vpn.data result: {:?}", result);
-
-        if result.is_empty() {
-            None
-        } else {
-            Some(result)
-        }
-    })
+    let Variant::Dict(entries) = &**dict.get(key)? else {
+        warn!("vpn.{} is not a dictionary", key);
+        return None;
+    };
+    let result: HashMap<String, String> = entries
+        .iter()
+        .filter_map(|(k, v)| match (k, v) {
+            (Variant::Str(k), Variant::Str(v)) => Some((k.to_string(), v.to_string())),
+            _ => None,
+        })
+        .collect();
+    debug!("vpn.{} keys: {:?}", key, result.keys().collect::<Vec<_>>());
+    Some(result)
 }
 
 #[cfg(test)]
@@ -459,12 +536,20 @@ mod tests {
             dev: None,
             remote_cert_tls: None,
             connection_type: None,
+            nm_options: Vec::new(),
         };
 
         let args = config.build_openvpn_args("/run/user/1000/openvpn-sso.sock");
 
-        assert_eq!(args[0], "--config");
-        assert_eq!(args[1], "/etc/openvpn/client/test.ovpn");
+        assert_eq!(
+            args[..4],
+            [
+                "--cd",
+                "/etc/openvpn/client",
+                "--config",
+                "/etc/openvpn/client/test.ovpn"
+            ]
+        );
         assert!(!args.iter().any(|a| a == "--client"));
 
         let mgmt_idx = args
@@ -507,6 +592,10 @@ mod tests {
             dev: Some("tun".to_string()),
             remote_cert_tls: Some("server".to_string()),
             connection_type: Some("tls".to_string()),
+            nm_options: vec![
+                "--tls-crypt".to_string(),
+                "/etc/openvpn/client/tc.key".to_string(),
+            ],
         };
 
         let args = config.build_openvpn_args("/run/user/1000/openvpn-sso.sock");
@@ -542,9 +631,65 @@ mod tests {
             .windows(3)
             .any(|w| w[0] == "--remote" && w[1] == "vpn.example.com" && w[2] == "1194"));
         assert!(args.windows(2).any(|w| w[0] == "--proto" && w[1] == "udp"));
+        assert!(args
+            .windows(2)
+            .any(|w| w[0] == "--tls-crypt" && w[1] == "/etc/openvpn/client/tc.key"));
 
         // extra_args are appended at the end
         assert_eq!(args[args.len() - 2], "--verb");
         assert_eq!(args[args.len() - 1], "3");
+    }
+
+    #[test]
+    fn from_nm_settings_reads_strings_verbatim() {
+        let connection =
+            connection_section("44444444-4444-4444-4444-444444444444", r#"Say "hi" \o/"#);
+        let vpn = vpn_section(&[("config", "/etc/openvpn/client/test.ovpn")]);
+        let config = ConnectionConfig::from_nm_settings(&settings_with(connection, vpn)).unwrap();
+        assert_eq!(config.id, r#"Say "hi" \o/"#);
+    }
+
+    #[test]
+    fn from_nm_settings_maps_networkmanager_openvpn_keys() {
+        let connection = connection_section("55555555-5555-5555-5555-555555555555", "Imported");
+        let vpn = vpn_section(&[
+            ("ca", "/etc/openvpn/client/ca.crt"),
+            ("proto-tcp", "yes"),
+            ("tls-crypt", "/etc/openvpn/client/tc.key"),
+            ("data-ciphers", "AES-256-GCM:CHACHA20-POLY1305"),
+            ("verify-x509-name", "name:vpn.example.com"),
+            ("float", "no"),
+            ("remote-random", "yes"),
+        ]);
+        let config = ConnectionConfig::from_nm_settings(&settings_with(connection, vpn)).unwrap();
+
+        assert_eq!(config.protocol.as_deref(), Some("tcp-client"));
+        assert_eq!(
+            config.nm_options,
+            [
+                "--tls-crypt",
+                "/etc/openvpn/client/tc.key",
+                "--data-ciphers",
+                "AES-256-GCM:CHACHA20-POLY1305",
+                "--remote-random",
+                "--verify-x509-name",
+                "vpn.example.com",
+                "name",
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_remotes_handles_lists_protocols_and_ipv6() {
+        assert_eq!(
+            parse_remotes("a.example.com:1194:udp, b.example.com tcp.example.com:443:tcp-client [2001:db8::1]:1195 2001:db8::2"),
+            vec![
+                Remote { host: "a.example.com", port: Some("1194"), proto: Some("udp") },
+                Remote { host: "b.example.com", port: None, proto: None },
+                Remote { host: "tcp.example.com", port: Some("443"), proto: Some("tcp-client") },
+                Remote { host: "2001:db8::1", port: Some("1195"), proto: None },
+                Remote { host: "2001:db8::2", port: None, proto: None },
+            ]
+        );
     }
 }
