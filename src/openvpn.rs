@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -198,10 +199,13 @@ impl OpenVpnManager {
         // Same location as NetworkManager-openvpn's management socket: the openvpn
         // AppArmor profile (e.g. on Ubuntu) allows @{run}/NetworkManager/nm-openvpn-*
         // but denies creating the socket in /tmp.
-        let socket_path = PathBuf::from(format!(
-            "/run/NetworkManager/nm-openvpn-sso-{}.sock",
-            config.uuid
-        ));
+        //
+        // Every manager gets its own socket: a previous connection of the same
+        // profile may still be shutting down, and its cleanup removes its socket.
+        static INSTANCE: AtomicU64 = AtomicU64::new(0);
+        let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let socket_path =
+            PathBuf::from(format!("{}-{}.sock", socket_prefix(&config.uuid), instance));
 
         Self {
             config,
@@ -265,12 +269,13 @@ impl OpenVpnManager {
         self.run_management_loop().await
     }
 
-    /// Kill any stale openvpn processes that reference our management socket path.
-    /// This handles the case where a previous connection attempt left orphan processes.
+    /// Kill any stale openvpn processes of this connection profile (any of its
+    /// management sockets). This handles the case where a previous connection
+    /// attempt left orphan processes.
     async fn kill_stale_openvpn_processes(&self) {
-        let socket_str = self.socket_path.to_string_lossy().to_string();
+        let socket_str = format!("{}-", socket_prefix(&self.config.uuid));
         match Command::new("pkill")
-            .args(["-f", &format!("openvpn.*{}", socket_str)])
+            .args(["-f", &format!("openvpn.*{}", regex_escape(&socket_str))])
             .output()
             .await
         {
@@ -385,20 +390,14 @@ impl OpenVpnManager {
                         warn!("Server rejected the session credentials");
                         continue;
                     }
-                    // Before that, the server may answer the placeholder
-                    // credentials with the login URL.
-                    if let Some(url) = extract_auth_url(request) {
-                        self.pending_auth_url = Some(url);
-                    }
-                    match self.pending_auth_url.clone() {
-                        Some(url) => self.begin_login(&url).await?,
-                        None => {
-                            return Err(anyhow!(
-                                "The server rejected the credentials without sending a login URL"
-                            ))
-                        }
-                    }
-                    continue;
+                    // Before that, it is AUTH_FAILED: OpenVPN (without
+                    // --auth-retry) exits next, so a login URL in the message
+                    // could not be used any more. Web logins arrive as
+                    // AUTH_PENDING/WEB_AUTH/OPEN_URL instead.
+                    return Err(anyhow!(
+                        "The server rejected the login ({})",
+                        redact_tokens(request)
+                    ));
                 }
 
                 if let Some(prompt) = PasswordPrompt::parse(request) {
@@ -434,7 +433,7 @@ impl OpenVpnManager {
                     info!("Sent credentials, waiting for the server's login request");
 
                     if let Some(url) = self.pending_auth_url.clone() {
-                        self.begin_login(&url).await?;
+                        self.begin_login(&url).await;
                     }
                 }
             } else if line.starts_with(">STATE:") {
@@ -471,7 +470,7 @@ impl OpenVpnManager {
                             if let Some(url) = extract_open_url(&full_state) {
                                 info!("Received SSO auth URL from AUTH_PENDING: {}", url);
                                 self.pending_auth_url = Some(url.clone());
-                                self.begin_login(&url).await?;
+                                self.begin_login(&url).await;
                             } else {
                                 warn!(
                                     "AUTH_PENDING state but no OPEN_URL found in: {}",
@@ -558,7 +557,7 @@ impl OpenVpnManager {
                 if let Some(url) = extract_auth_url(info) {
                     info!("Received auth URL from server: {}", url);
                     self.pending_auth_url = Some(url.clone());
-                    self.begin_login(&url).await?;
+                    self.begin_login(&url).await;
                 }
             } else if line.starts_with(">HOLD:") {
                 // With --management-hold OpenVPN waits for "hold release" at
@@ -595,15 +594,19 @@ impl OpenVpnManager {
         Ok(())
     }
 
-    /// Report the login URL and start the browser login for it (once).
-    async fn begin_login(&mut self, url: &str) -> Result<()> {
+    /// Report the login URL and start the browser login for it (once). A URL
+    /// that can't be used is logged; the server's answer (or its timeout)
+    /// decides the outcome either way.
+    async fn begin_login(&mut self, url: &str) {
         self.event_tx
             .send(VpnEvent::AuthRequired {
                 auth_url: Some(url.to_string()),
             })
             .await
             .ok();
-        self.start_browser_login(url)
+        if let Err(e) = self.start_browser_login(url) {
+            error!("Cannot start the browser login: {}", e);
+        }
     }
 
     /// Start the browser-based SSO login in a background task.
@@ -746,6 +749,25 @@ fn mgmt_quote(value: &str) -> Result<String> {
     Ok(quoted)
 }
 
+/// Common start of the management socket paths of a connection profile, in
+/// the same location as NetworkManager-openvpn's: the openvpn AppArmor profile
+/// (e.g. on Ubuntu) allows @{run}/NetworkManager/nm-openvpn-* but denies /tmp.
+fn socket_prefix(uuid: &str) -> String {
+    format!("/run/NetworkManager/nm-openvpn-sso-{}", uuid)
+}
+
+/// Escape regex metacharacters for pkill's pattern.
+fn regex_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 /// Whether OpenVPN restarted the connection because the server rejected our
 /// credentials (">STATE:...,RECONNECTING,auth-failure (auth-token)"), so only a
 /// new browser login can bring the tunnel back.
@@ -755,12 +777,16 @@ fn needs_new_login(reconnect_reason: &str) -> bool {
 
 /// Extract OPEN_URL from an OpenVPN AUTH_PENDING state message.
 /// The state details may look like: "timeout 120,OPEN_URL:http://host:port/path?query"
+/// and are comma separated, so the URL ends at a comma there.
 fn extract_open_url(message: &str) -> Option<String> {
+    extract_open_url_until(message, |c| c == ',' || c.is_whitespace())
+}
+
+fn extract_open_url_until(message: &str, is_end: impl Fn(char) -> bool) -> Option<String> {
     if let Some(pos) = message.find("OPEN_URL:") {
         let url_start = pos + "OPEN_URL:".len();
-        // URL ends at comma, whitespace, or end of string
         let url_end = message[url_start..]
-            .find(|c: char| c == ',' || c.is_whitespace())
+            .find(is_end)
             .map(|i| url_start + i)
             .unwrap_or(message.len());
         let url = &message[url_start..url_end];
@@ -785,8 +811,9 @@ fn extract_auth_url(message: &str) -> Option<String> {
         }
     }
 
-    // Pattern 1b: OPEN_URL:http://... (from AUTH_PENDING state or control message)
-    if let Some(url) = extract_open_url(message) {
+    // Pattern 1b: OPEN_URL:http://... in a message of its own (">INFOMSG:"),
+    // where a comma belongs to the URL (e.g. in its query)
+    if let Some(url) = extract_open_url_until(message, char::is_whitespace) {
         return Some(url);
     }
 
@@ -1097,6 +1124,20 @@ mod tests {
             extract_open_url(msg),
             Some("http://host:9000/auth".to_string())
         );
+    }
+
+    #[test]
+    fn extract_auth_url_keeps_commas_of_an_infomsg_open_url() {
+        let msg = "OPEN_URL:https://sso.example.com/login?scope=a,b&x=1";
+        assert_eq!(
+            extract_auth_url(msg),
+            Some("https://sso.example.com/login?scope=a,b&x=1".to_string())
+        );
+    }
+
+    #[test]
+    fn regex_escape_escapes_metacharacters() {
+        assert_eq!(regex_escape("/run/a.b-1"), "/run/a\\.b-1");
     }
 
     #[test]
