@@ -89,6 +89,8 @@ const NM_OPTIONS: &[(&str, NmOption)] = &[
     ("ping", NmOption::Value("--ping")),
     ("ping-exit", NmOption::Value("--ping-exit")),
     ("ping-restart", NmOption::Value("--ping-restart")),
+    ("connect-timeout", NmOption::Value("--connect-timeout")),
+    ("allow-compression", NmOption::Value("--allow-compression")),
     ("float", NmOption::Flag("--float")),
     ("remote-random", NmOption::Flag("--remote-random")),
 ];
@@ -114,8 +116,7 @@ fn parse_remotes(value: &str) -> Vec<Remote<'_>> {
                     Some((host, rest)) => (host, rest.strip_prefix(':').unwrap_or(rest)),
                     None => (entry, ""),
                 }
-            } else if entry.matches(':').count() > 2 {
-                // A bare IPv6 address
+            } else if is_bare_ipv6(entry) {
                 (entry, "")
             } else {
                 entry.split_once(':').unwrap_or((entry, ""))
@@ -128,6 +129,18 @@ fn parse_remotes(value: &str) -> Vec<Remote<'_>> {
             }
         })
         .collect()
+}
+
+/// Whether a remote entry without brackets is an IPv6 address rather than
+/// "host:port:proto": three or more colons, or two where the middle part is
+/// not a port number ("fe80::1", "::1").
+fn is_bare_ipv6(entry: &str) -> bool {
+    let parts: Vec<&str> = entry.split(':').collect();
+    match parts.len() {
+        0..=2 => false,
+        3 => parts[0].is_empty() || parts[1].parse::<u16>().is_err(),
+        _ => true,
+    }
 }
 
 /// Split NetworkManager's "verify-x509-name" ("type:name") into OpenVPN's
@@ -175,8 +188,16 @@ impl ConnectionConfig {
         let ta_dir = vpn_data.get("ta-dir").cloned();
         let cipher = vpn_data.get("cipher").cloned();
         let auth = vpn_data.get("auth").cloned();
-        let dev = vpn_data.get("dev").cloned();
-        let remote_cert_tls = vpn_data.get("remote-cert-tls").cloned();
+        // NetworkManager-openvpn marks TAP as "tap-dev" = "yes"
+        let dev = vpn_data.get("dev").cloned().or_else(|| {
+            (vpn_data.get("tap-dev").map(String::as_str) == Some("yes")).then(|| "tap".to_string())
+        });
+        // "ns-cert-type" is the legacy form of the same check (and gone
+        // from OpenVPN 2.6); its values "server"/"client" mean the same
+        let remote_cert_tls = vpn_data
+            .get("remote-cert-tls")
+            .or_else(|| vpn_data.get("ns-cert-type"))
+            .cloned();
         let connection_type = vpn_data.get("connection-type").cloned();
 
         // Validate: need either a config file or at least a CA cert
@@ -213,6 +234,26 @@ impl ConnectionConfig {
         }
         if let Some(value) = vpn_data.get("verify-x509-name") {
             nm_options.extend(verify_x509_name_args(value));
+        }
+        if let Some(dir) = vpn_data.get("crl-verify-dir") {
+            nm_options.extend(["--crl-verify".to_string(), dir.clone(), "dir".to_string()]);
+        }
+        // "yes" means the option without its optional argument
+        if let Some(value) = vpn_data.get("comp-lzo") {
+            let value = if value == "no-by-default" {
+                "no"
+            } else {
+                value.as_str()
+            };
+            nm_options.extend(["--comp-lzo".to_string(), value.to_string()]);
+        }
+        for (key, flag) in [("compress", "--compress"), ("mssfix", "--mssfix")] {
+            if let Some(value) = vpn_data.get(key) {
+                nm_options.push(flag.to_string());
+                if value != "yes" {
+                    nm_options.push(value.clone());
+                }
+            }
         }
         let username = vpn_data.get("username").cloned();
 
@@ -251,7 +292,9 @@ impl ConnectionConfig {
         if let Some(ref config_path) = self.config_path {
             // .ovpn file mode: use --config. Files named in it (ca, cert, ...)
             // are usually relative to its folder, so run OpenVPN from there.
-            if let Some(dir) = config_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            // Only for an absolute path: OpenVPN changes directory when it
+            // reads --cd, before it opens --config.
+            if let Some(dir) = config_path.parent().filter(|_| config_path.is_absolute()) {
                 args.extend(["--cd".to_string(), dir.to_string_lossy().to_string()]);
             }
             args.extend([
@@ -660,6 +703,11 @@ mod tests {
             ("verify-x509-name", "name:vpn.example.com"),
             ("float", "no"),
             ("remote-random", "yes"),
+            ("tap-dev", "yes"),
+            ("ns-cert-type", "server"),
+            ("comp-lzo", "no-by-default"),
+            ("mssfix", "yes"),
+            ("connect-timeout", "30"),
         ]);
         let config = ConnectionConfig::from_nm_settings(&settings_with(connection, vpn)).unwrap();
 
@@ -671,12 +719,28 @@ mod tests {
                 "/etc/openvpn/client/tc.key",
                 "--data-ciphers",
                 "AES-256-GCM:CHACHA20-POLY1305",
+                "--connect-timeout",
+                "30",
                 "--remote-random",
                 "--verify-x509-name",
                 "vpn.example.com",
                 "name",
+                "--comp-lzo",
+                "no",
+                "--mssfix",
             ]
         );
+        assert_eq!(config.dev.as_deref(), Some("tap"));
+        assert_eq!(config.remote_cert_tls.as_deref(), Some("server"));
+    }
+
+    #[test]
+    fn build_openvpn_args_skips_cd_for_a_relative_config_path() {
+        let connection = connection_section("66666666-6666-6666-6666-666666666666", "Relative");
+        let vpn = vpn_section(&[("config", "client/x.ovpn")]);
+        let config = ConnectionConfig::from_nm_settings(&settings_with(connection, vpn)).unwrap();
+        let args = config.build_openvpn_args("/run/sock");
+        assert_eq!(args[..2], ["--config", "client/x.ovpn"]);
     }
 
     #[test]
@@ -689,6 +753,21 @@ mod tests {
                 Remote { host: "tcp.example.com", port: Some("443"), proto: Some("tcp-client") },
                 Remote { host: "2001:db8::1", port: Some("1195"), proto: None },
                 Remote { host: "2001:db8::2", port: None, proto: None },
+            ]
+        );
+        assert_eq!(
+            parse_remotes("fe80::1 ::1"),
+            vec![
+                Remote {
+                    host: "fe80::1",
+                    port: None,
+                    proto: None
+                },
+                Remote {
+                    host: "::1",
+                    port: None,
+                    proto: None
+                },
             ]
         );
     }
