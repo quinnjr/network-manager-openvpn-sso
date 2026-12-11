@@ -212,6 +212,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history and tags, so the changelog finds the previous tag
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
