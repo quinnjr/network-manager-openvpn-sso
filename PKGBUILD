@@ -1,19 +1,17 @@
 # Maintainer: Joseph R. Quinn <quinn.josephr@protonmail.com>
-pkgname=networkmanager-openvpn-sso
+pkgbase=networkmanager-openvpn-sso
+pkgname=('networkmanager-openvpn-sso' 'networkmanager-openvpn-sso-plasma')
 pkgver=0.4.0
 pkgrel=1
 pkgdesc="NetworkManager VPN plugin for OpenVPN with SSO/OAuth authentication"
 arch=('x86_64')
 url="https://github.com/quinnjr/network-manager-openvpn-sso"
 license=('MIT')
-depends=('networkmanager' 'openvpn' 'dbus')
-makedepends=('cargo' 'rust' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n' 'kcoreaddons')
-optdepends=('plasma-nm: KDE Plasma network manager integration')
-provides=('networkmanager-openvpn-sso')
-conflicts=('networkmanager-openvpn-sso-git')
+makedepends=('cargo' 'cmake' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n' 'kcoreaddons' 'plasma-nm')
 # !lto: makepkg's -flto CFLAGS produce GCC bitcode objects for aws-lc's C code
 # that rust's lld cannot link (undefined C symbols at link time)
-options=('!lto')
+# !debug: the binary is stripped by the release profile already
+options=('!lto' '!debug')
 source=()
 sha256sums=()
 
@@ -21,14 +19,18 @@ build() {
     cd "$startdir"
     cargo build --release --locked
 
-    # Build plasma-nm plugin if plasma-nm and KDE dependencies are available
-    if pkg-config --exists "KF6NetworkManagerQt" && [[ -f /usr/lib/libplasmanm_editor.so ]]; then
-        cmake -B plasma-nm-plugin/build -S plasma-nm-plugin
-        cmake --build plasma-nm-plugin/build
-    fi
+    # The plasma-nm plugin; built outside the source tree so that a build
+    # directory left over from a manual build is never packaged
+    cmake -B "$srcdir/plasma-build" -S plasma-nm-plugin -DCMAKE_BUILD_TYPE=None
+    cmake --build "$srcdir/plasma-build"
 }
 
-package() {
+package_networkmanager-openvpn-sso() {
+    depends=('networkmanager' 'openvpn' 'dbus' 'bash' 'libgcc' 'glibc')
+    optdepends=('networkmanager-openvpn: import .ovpn files with nmcli'
+                'networkmanager-openvpn-sso-plasma: KDE Plasma network applet integration')
+    conflicts=('networkmanager-openvpn-sso-git')
+
     cd "$startdir"
 
     # Install binary (same location pattern as nm-openvpn-service)
@@ -51,12 +53,18 @@ package() {
     install -Dm644 "data/vpn-sso-connect.desktop" \
         "$pkgdir/usr/share/applications/vpn-sso-connect.desktop"
 
-    # Install plasma-nm plugin if built
-    if [[ -f "plasma-nm-plugin/build/plasmanetworkmanagement_openvpnssoui.so" ]]; then
-        install -Dm755 "plasma-nm-plugin/build/plasmanetworkmanagement_openvpnssoui.so" \
-            "$pkgdir/usr/lib/qt6/plugins/plasma/network/vpn/plasmanetworkmanagement_openvpnssoui.so"
-    fi
-
     # Install license
+    install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
+
+package_networkmanager-openvpn-sso-plasma() {
+    pkgdesc="KDE Plasma network applet support for networkmanager-openvpn-sso"
+    depends=('networkmanager-openvpn-sso' 'plasma-nm' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n'
+             'kcoreaddons' 'libnm' 'glib2' 'libgcc' 'libstdc++' 'glibc')
+
+    cd "$startdir"
+
+    install -Dm755 "$srcdir/plasma-build/plasmanetworkmanagement_openvpnssoui.so" \
+        "$pkgdir/usr/lib/qt6/plugins/plasma/network/vpn/plasmanetworkmanagement_openvpnssoui.so"
     install -Dm644 "LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 }

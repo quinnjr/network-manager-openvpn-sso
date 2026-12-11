@@ -22,6 +22,10 @@ find_package(KF6NetworkManagerQt REQUIRED)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(NM REQUIRED IMPORTED_TARGET libnm>=1.4.0)
 
+# Plugin metadata, with the version taken from project() above
+configure_file(plasmanetworkmanagement_openvpnssoui.json.in
+    ${CMAKE_CURRENT_BINARY_DIR}/plasmanetworkmanagement_openvpnssoui.json @ONLY)
+
 add_library(plasmanetworkmanagement_openvpnssoui MODULE
     openvpnsso.cpp
     openvpnsso.h
@@ -35,6 +39,8 @@ add_library(plasmanetworkmanagement_openvpnssoui MODULE
 
 target_include_directories(plasmanetworkmanagement_openvpnssoui PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/include
+    # moc looks up the configured plugin metadata (K_PLUGIN_CLASS_WITH_JSON) here
+    ${CMAKE_CURRENT_BINARY_DIR}
 )
 
 # Link against plasma-nm editor library (installed by plasma-nm package)

@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
-use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
+use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
 use zbus::{interface, Connection};
 use zbus::{OwnedVariant, Variant};
@@ -45,23 +45,36 @@ enum NMVpnPluginFailure {
     BadIpConfig = 2,
 }
 
+/// Errors of the VPN plugin interface, named as NetworkManager's
+/// (NM_VPN_PLUGIN_ERROR, "org.freedesktop.NetworkManager.VPN.Error.*").
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.NetworkManager.VPN.Error")]
+pub enum VpnPluginError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    /// The connection settings are unusable
+    BadArguments(String),
+    /// A connection is already being made or up
+    AlreadyStarted(String),
+}
+
 /// Shared plugin state
 pub struct PluginState {
-    pub vpn_manager: Option<OpenVpnManager>,
-    pub current_config: Option<ConnectionConfig>,
     pub state: NMVpnServiceState,
-    /// Asks the task running `OpenVpnManager::connect` to disconnect. While that
-    /// task runs (i.e. for the whole lifetime of a connection) it owns the
-    /// manager, so `vpn_manager` above is `None`.
+    /// Counts Connect calls. Each connection's tasks remember theirs and
+    /// stop acting once a newer connection has started, so a late event from
+    /// an old connection (e.g. its "stopped") cannot end the new one.
+    pub generation: u64,
+    /// Asks the task running `OpenVpnManager::connect` to disconnect. That
+    /// task owns the manager for the whole lifetime of the connection.
     pub stop_tx: Option<oneshot::Sender<()>>,
 }
 
 impl Default for PluginState {
     fn default() -> Self {
         Self {
-            vpn_manager: None,
-            current_config: None,
             state: NMVpnServiceState::Init,
+            generation: 0,
             stop_tx: None,
         }
     }
@@ -70,8 +83,18 @@ impl Default for PluginState {
 /// The VPN Plugin D-Bus object
 pub struct VpnPlugin {
     inner_state: Arc<RwLock<PluginState>>,
-    event_rx: Arc<Mutex<Option<mpsc::Receiver<VpnEvent>>>>,
-    connection: Arc<Mutex<Option<Connection>>>,
+    connection: Connection,
+}
+
+/// Section and key names of NetworkManager settings, for logging. The values
+/// are left out: the "vpn" section carries the secrets.
+fn settings_keys(settings: &HashMap<String, HashMap<String, OwnedVariant>>) -> Vec<String> {
+    let mut keys: Vec<String> = settings
+        .iter()
+        .flat_map(|(section, data)| data.keys().map(move |key| format!("{}.{}", section, key)))
+        .collect();
+    keys.sort();
+    keys
 }
 
 #[interface(name = "org.freedesktop.NetworkManager.VPN.Plugin")]
@@ -80,102 +103,79 @@ impl VpnPlugin {
     async fn connect(
         &mut self,
         connection: HashMap<String, HashMap<String, OwnedVariant>>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), VpnPluginError> {
         info!("Connect called");
-        debug!("Connection settings: {:?}", connection);
+        debug!("Connection settings: {:?}", settings_keys(&connection));
 
         // Parse connection config
         let config = ConnectionConfig::from_nm_settings(&connection)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(|e| VpnPluginError::BadArguments(e.to_string()))?;
 
         info!("Connecting to VPN: {} ({})", config.id, config.uuid);
 
-        // Create event channel
         let (tx, rx) = mpsc::channel(100);
-
-        // Store receiver for event processing
-        {
-            let mut rx_guard = self.event_rx.lock().await;
-            *rx_guard = Some(rx);
-        }
-
-        // Create and store VPN manager
-        let vpn_manager = OpenVpnManager::new(config.clone(), tx);
+        let mut manager = OpenVpnManager::new(config, tx);
         let (stop_tx, mut stop_rx) = oneshot::channel();
 
-        // Update state
-        {
+        let generation = {
             let mut state = self.inner_state.write().await;
-            state.current_config = Some(config.clone());
-            state.state = NMVpnServiceState::Starting;
-            state.vpn_manager = Some(vpn_manager);
+            // One connection at a time (supports-multiple-connections=false).
+            // NetworkManager tracks the plugin's signals, not connections, so
+            // replacing a running connection would leave it unaware that the
+            // previous one ended. libnm's plugins answer the same way.
+            if state.stop_tx.is_some() {
+                return Err(VpnPluginError::AlreadyStarted(
+                    "A VPN connection is already active".to_string(),
+                ));
+            }
             state.stop_tx = Some(stop_tx);
-        }
+            state.generation += 1;
+            state.state = NMVpnServiceState::Starting;
+            state.generation
+        };
 
-        // Start connection in background
-        let state_clone = self.inner_state.clone();
-
+        // Run the connection in the background. The manager lives in this
+        // task; dropping it at the end stops a still running OpenVPN.
+        let task_state = self.inner_state.clone();
         tokio::spawn(async move {
-            // Take manager temporarily to run connect
-            let mut manager = {
-                let mut state = state_clone.write().await;
-                state.vpn_manager.take()
+            let result = tokio::select! {
+                result = manager.connect() => Some(result),
+                _ = &mut stop_rx => None,
             };
-
-            if let Some(ref mut mgr) = manager {
-                let result = tokio::select! {
-                    result = mgr.connect() => Some(result),
-                    _ = &mut stop_rx => None,
-                };
-                match result {
-                    Some(Ok(())) => {
-                        info!("OpenVPN management session ended");
+            match result {
+                Some(Ok(())) => {
+                    info!("OpenVPN management session ended");
+                }
+                Some(Err(e)) => {
+                    error!("VPN connection failed: {}", e);
+                    // OpenVPN may still be running, e.g. waiting for a hold
+                    // release after the server rejected the session.
+                    if let Err(e) = manager.disconnect().await {
+                        warn!("Error during disconnect: {}", e);
                     }
-                    Some(Err(e)) => {
-                        error!("VPN connection failed: {}", e);
-                        // OpenVPN may still be running, e.g. waiting for a hold
-                        // release after the server rejected the session.
-                        if let Err(e) = mgr.disconnect().await {
-                            warn!("Error during disconnect: {}", e);
-                        }
-                        let mut state = state_clone.write().await;
-                        state.state = NMVpnServiceState::Stopped;
-                    }
-                    None => {
-                        // Disconnect was requested while connecting/connected.
-                        // Dropping the connect future closed our management
-                        // connection, so disconnect() can open its own.
-                        if let Err(e) = mgr.disconnect().await {
-                            warn!("Error during disconnect: {}", e);
-                        }
+                }
+                None => {
+                    // Disconnect was requested while connecting/connected.
+                    // Dropping the connect future closed our management
+                    // connection, so disconnect() can open its own.
+                    if let Err(e) = manager.disconnect().await {
+                        warn!("Error during disconnect: {}", e);
                     }
                 }
             }
 
-            // Store manager back
-            {
-                let mut state = state_clone.write().await;
-                state.vpn_manager = manager;
+            let mut state = task_state.write().await;
+            if state.generation == generation {
+                state.stop_tx = None;
             }
         });
 
-        // Start event processing
-        let emitter_state = self.inner_state.clone();
-        let event_rx_clone = self.event_rx.clone();
-        let conn_clone = self.connection.clone();
-
-        tokio::spawn(async move {
-            // Get connection for signal emission
-            let conn = {
-                let guard = conn_clone.lock().await;
-                guard.clone()
-            };
-            if let Some(connection) = conn {
-                process_vpn_events(event_rx_clone, emitter_state, connection).await;
-            } else {
-                error!("No D-Bus connection available for event processing");
-            }
-        });
+        tokio::spawn(process_vpn_events(
+            rx,
+            self.inner_state.clone(),
+            self.connection.clone(),
+            generation,
+        ));
 
         Ok(())
     }
@@ -185,7 +185,7 @@ impl VpnPlugin {
         &mut self,
         connection: HashMap<String, HashMap<String, OwnedVariant>>,
         _details: HashMap<String, OwnedVariant>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), VpnPluginError> {
         self.connect(connection).await
     }
 
@@ -193,25 +193,14 @@ impl VpnPlugin {
     async fn need_secrets(
         &self,
         connection: HashMap<String, HashMap<String, OwnedVariant>>,
-    ) -> zbus::fdo::Result<String> {
+    ) -> Result<String, VpnPluginError> {
         info!("NeedSecrets called");
-
-        // Log all received data for debugging
-        for (section, data) in &connection {
-            info!(
-                "  Section '{}' keys: {:?}",
-                section,
-                data.keys().collect::<Vec<_>>()
-            );
-            for (key, val) in data {
-                info!("    {}: {:?}", key, val);
-            }
-        }
+        debug!("Connection settings: {:?}", settings_keys(&connection));
 
         // Parse config to get connection UUID
         let config = ConnectionConfig::from_nm_settings(&connection).map_err(|e| {
             error!("Failed to parse connection config: {}", e);
-            zbus::fdo::Error::Failed(e.to_string())
+            VpnPluginError::BadArguments(e.to_string())
         })?;
 
         info!(
@@ -228,23 +217,26 @@ impl VpnPlugin {
     async fn disconnect(&mut self) -> zbus::fdo::Result<()> {
         info!("Disconnect called");
 
-        let mut state = self.inner_state.write().await;
-        state.state = NMVpnServiceState::Stopping;
+        let stop_tx = {
+            let mut state = self.inner_state.write().await;
+            state.state = NMVpnServiceState::Stopping;
+            state.stop_tx.take()
+        };
 
-        // A running connection task owns the manager; ask it to disconnect.
-        if let Some(stop_tx) = state.stop_tx.take() {
-            let _ = stop_tx.send(());
-        }
-
-        if let Some(ref mut manager) = state.vpn_manager {
-            if let Err(e) = manager.disconnect().await {
-                warn!("Error during disconnect: {}", e);
+        // A running connection stops OpenVPN and then reports Stopped.
+        if let Some(stop_tx) = stop_tx {
+            if stop_tx.send(()).is_ok() {
+                return Ok(());
             }
         }
 
-        state.vpn_manager = None;
-        state.current_config = None;
-        state.state = NMVpnServiceState::Stopped;
+        // Nothing is running (any more): report Stopped ourselves.
+        self.inner_state.write().await.state = NMVpnServiceState::Stopped;
+        if let Err(e) =
+            emit_state_changed(&self.connection, NMVpnServiceState::Stopped as u32).await
+        {
+            warn!("Failed to emit StateChanged signal: {}", e);
+        }
 
         Ok(())
     }
@@ -309,19 +301,16 @@ impl VpnPlugin {
 
 /// Process VPN events and emit D-Bus signals
 async fn process_vpn_events(
-    event_rx: Arc<Mutex<Option<mpsc::Receiver<VpnEvent>>>>,
+    mut rx: mpsc::Receiver<VpnEvent>,
     state: Arc<RwLock<PluginState>>,
     connection: Connection,
+    generation: u64,
 ) {
-    let mut rx = {
-        let mut guard = event_rx.lock().await;
-        match guard.take() {
-            Some(rx) => rx,
-            None => return,
-        }
-    };
-
     while let Some(event) = rx.recv().await {
+        if state.read().await.generation != generation {
+            debug!("Dropping event of a superseded connection: {:?}", event);
+            break;
+        }
         match event {
             VpnEvent::State(vpn_state) => {
                 debug!("VPN state: {:?}", vpn_state);
@@ -365,6 +354,28 @@ async fn process_vpn_events(
             VpnEvent::Connected(vpn_config) => {
                 info!("VPN connected: {:?}", vpn_config);
 
+                let Some(ip4_config) = build_ip4_config(&vpn_config) else {
+                    error!("OpenVPN reported no IPv4 address for the tunnel");
+                    let stop_tx = {
+                        let mut state_guard = state.write().await;
+                        state_guard.state = NMVpnServiceState::Stopped;
+                        state_guard.stop_tx.take()
+                    };
+                    if let Err(e) = emit_failure(&connection, NMVpnPluginFailure::BadIpConfig).await
+                    {
+                        warn!("Failed to emit Failure signal: {}", e);
+                    }
+                    if let Err(e) =
+                        emit_state_changed(&connection, NMVpnServiceState::Stopped as u32).await
+                    {
+                        warn!("Failed to emit StateChanged signal: {}", e);
+                    }
+                    if let Some(stop_tx) = stop_tx {
+                        let _ = stop_tx.send(());
+                    }
+                    continue;
+                };
+
                 // Update state to Started/Connected
                 {
                     let mut state_guard = state.write().await;
@@ -377,7 +388,7 @@ async fn process_vpn_events(
                 }
 
                 // Then emit Ip4Config signal with IP configuration
-                if let Err(e) = emit_ip4_config(&connection, &vpn_config).await {
+                if let Err(e) = emit_ip4_config(&connection, ip4_config).await {
                     warn!("Failed to emit Ip4Config signal: {}", e);
                 }
 
@@ -392,11 +403,9 @@ async fn process_vpn_events(
             }
             VpnEvent::Failed(reason) => {
                 error!("VPN failed: {}", reason);
-                let mut state_guard = state.write().await;
-                state_guard.state = NMVpnServiceState::Stopped;
+                state.write().await.state = NMVpnServiceState::Stopped;
 
-                // Emit Failure signal (1 = connect failed)
-                if let Err(e) = emit_failure(&connection, 1).await {
+                if let Err(e) = emit_failure(&connection, NMVpnPluginFailure::ConnectFailed).await {
                     warn!("Failed to emit Failure signal: {}", e);
                 }
 
@@ -518,10 +527,10 @@ async fn emit_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<
 }
 
 /// Emit Ip4Config signal
-async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<()> {
-    let Some(config) = build_ip4_config(vpn_config) else {
-        return Err(anyhow!("OpenVPN reported no IPv4 address for the tunnel"));
-    };
+async fn emit_ip4_config(
+    connection: &Connection,
+    config: HashMap<&'static str, Variant<'static>>,
+) -> Result<()> {
     info!("Emitting Ip4Config signal: {:?}", config);
     connection
         .emit_signal(
@@ -536,15 +545,15 @@ async fn emit_ip4_config(connection: &Connection, vpn_config: &VpnConfig) -> Res
 }
 
 /// Emit Failure signal
-async fn emit_failure(connection: &Connection, reason: u32) -> Result<()> {
-    info!("Emitting Failure signal with reason: {}", reason);
+async fn emit_failure(connection: &Connection, reason: NMVpnPluginFailure) -> Result<()> {
+    info!("Emitting Failure signal with reason: {:?}", reason);
     connection
         .emit_signal(
             None::<&str>,
             OBJECT_PATH,
             "org.freedesktop.NetworkManager.VPN.Plugin",
             "Failure",
-            &(reason,),
+            &(reason as u32,),
         )
         .await
         .map_err(|e| anyhow!("Failed to emit signal: {}", e))
@@ -559,8 +568,7 @@ pub async fn run_service() -> Result<()> {
 
     let plugin = VpnPlugin {
         inner_state: Arc::new(RwLock::new(PluginState::default())),
-        event_rx: Arc::new(Mutex::new(None)),
-        connection: Arc::new(Mutex::new(Some(connection.clone()))),
+        connection: connection.clone(),
     };
 
     // Register the object

@@ -41,6 +41,8 @@ void OpenVpnSsoSettingWidget::loadConfig(const NetworkManager::Setting::Ptr &set
 {
     auto vpnSetting = setting.staticCast<NetworkManager::VpnSetting>();
     const NMStringMap data = vpnSetting->data();
+    m_data = data;
+    m_secrets = vpnSetting->secrets();
 
     // Config file path
     const QString configPath = data.value(QStringLiteral("config"));
@@ -70,15 +72,20 @@ void OpenVpnSsoSettingWidget::loadConfig(const NetworkManager::Setting::Ptr &set
 
 QVariantMap OpenVpnSsoSettingWidget::setting() const
 {
-    NMStringMap data;
+    // Start from the loaded data so that settings this editor doesn't show
+    // survive saving; replace the ones it does show.
+    NMStringMap data = m_data;
+    for (const auto &key : {QStringLiteral("config"), QStringLiteral("remote"), QStringLiteral("port"), QStringLiteral("proto")}) {
+        data.remove(key);
+    }
 
-    // Config file path (required)
+    // Config file path
     const QUrl configUrl = m_ui->configPath->url();
-    if (configUrl.isValid()) {
+    if (configUrl.isValid() && !configUrl.toLocalFile().isEmpty()) {
         data.insert(QStringLiteral("config"), configUrl.toLocalFile());
     }
 
-    // Gateway override (optional)
+    // Gateway override (optional): host[:port[:proto]], several separated by commas
     const QString gateway = m_ui->gateway->text().trimmed();
     if (!gateway.isEmpty()) {
         data.insert(QStringLiteral("remote"), gateway);
@@ -99,12 +106,18 @@ QVariantMap OpenVpnSsoSettingWidget::setting() const
     NetworkManager::VpnSetting setting;
     setting.setServiceType(QStringLiteral("org.freedesktop.NetworkManager.openvpn-sso"));
     setting.setData(data);
+    setting.setSecrets(m_secrets);
 
     return setting.toMap();
 }
 
 bool OpenVpnSsoSettingWidget::isValid() const
 {
-    const QUrl configUrl = m_ui->configPath->url();
-    return configUrl.isValid() && QFile::exists(configUrl.toLocalFile());
+    const QString configPath = m_ui->configPath->url().toLocalFile();
+    if (!configPath.isEmpty()) {
+        return QFile::exists(configPath);
+    }
+    // Without a config file the service builds the OpenVPN options from the
+    // individual settings (as imported with nmcli), which need at least a CA.
+    return !m_data.value(QStringLiteral("ca")).isEmpty();
 }

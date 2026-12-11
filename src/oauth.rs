@@ -16,10 +16,6 @@ use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, warn};
-use url::Url;
-
-/// Timeout for waiting for OAuth callback
-const AUTH_TIMEOUT_SECS: u64 = 60;
 
 /// Channel type for sending the OAuth result from the callback handler
 type OAuthResultSender = Arc<tokio::sync::Mutex<Option<oneshot::Sender<Result<(String, String)>>>>>;
@@ -35,81 +31,6 @@ impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
     }
-}
-
-/// Result of OAuth authentication
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
-pub struct OAuthResult {
-    /// The authorization code or token received
-    pub code: String,
-    /// State parameter (for CSRF verification)
-    pub state: Option<String>,
-    /// Full callback URL (some servers need this)
-    pub callback_url: String,
-}
-
-/// Parameters received on OAuth callback
-#[derive(Debug, Deserialize)]
-struct CallbackParams {
-    code: Option<String>,
-    token: Option<String>,
-    access_token: Option<String>,
-    state: Option<String>,
-    error: Option<String>,
-    error_description: Option<String>,
-}
-
-/// Shared state for the callback server
-struct CallbackState {
-    result_tx: oneshot::Sender<Result<OAuthResult>>,
-    expected_state: Option<String>,
-}
-
-/// Perform OAuth authentication via browser
-///
-/// For OpenVPN web-auth, the server handles the OAuth callback itself.
-/// We just need to open the browser and return immediately - the server
-/// will signal auth success through the management interface.
-pub async fn authenticate(auth_url: &str, _state: Option<&str>) -> Result<OAuthResult> {
-    // Parse and validate the auth URL
-    let _url = Url::parse(auth_url).context("Invalid auth URL")?;
-
-    info!("Opening browser for server-handled OAuth authentication");
-
-    // Try multiple methods to open the browser since we run as root
-    // Use spawn_blocking to avoid nested runtime issues with open crate
-    let url_owned = auth_url.to_string();
-    let browser_opened = tokio::task::spawn_blocking(move || try_open_browser(&url_owned))
-        .await
-        .unwrap_or(false);
-
-    if browser_opened {
-        info!("Browser opened successfully");
-        show_notification(
-            "VPN Authentication",
-            "Please complete login in your browser...",
-        );
-    } else {
-        warn!("Could not open browser automatically");
-        // Show the URL in a notification so user can open it manually
-        show_notification(
-            "VPN SSO Login Required",
-            &format!("Please open: {}", auth_url),
-        );
-    }
-
-    // Also log the URL to journald so it can be found if notifications fail
-    info!("SSO Login URL: {}", auth_url);
-
-    // Return a placeholder result - the actual authentication is handled
-    // by the OpenVPN server. We'll know auth succeeded when the management
-    // interface reports state changes.
-    Ok(OAuthResult {
-        code: "server-handled".to_string(),
-        state: None,
-        callback_url: auth_url.to_string(),
-    })
 }
 
 /// The localhost port for receiving the OAuth callback from Google.
@@ -283,7 +204,7 @@ async fn handle_sso_callback(
 
     // Show a "please wait" page - the main task will POST to the VPN server
     Html(r#"<!DOCTYPE html>
-<html><head><title>CoreVPN - Authenticating</title>
+<html><head><title>OpenVPN SSO - Authenticating</title>
 <style>body{font-family:system-ui;display:flex;justify-content:center;align-items:center;height:100vh;margin:0;background:#1a1a2e;color:#eee}
 .card{background:#16213e;border-radius:12px;padding:40px;text-align:center;box-shadow:0 8px 32px rgba(0,0,0,.3)}
 h1{color:#4ecca3;margin-bottom:10px}p{color:#aaa}.spinner{width:40px;height:40px;border:4px solid rgba(78,204,163,.2);border-top:4px solid #4ecca3;border-radius:50%;animation:spin 1s linear infinite;margin:20px auto}
@@ -736,150 +657,6 @@ fn get_uid_for_user(username: &str) -> Option<u32> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
-/// Perform OAuth authentication with local callback server
-///
-/// Opens the auth URL in the system browser, starts a localhost server
-/// to receive the callback, and returns the result.
-#[allow(dead_code)]
-pub async fn authenticate_with_callback(
-    auth_url: &str,
-    state: Option<&str>,
-) -> Result<OAuthResult> {
-    // Parse and validate the auth URL
-    let _url = Url::parse(auth_url).context("Invalid auth URL")?;
-
-    // Find an available port for the callback server
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .context("Failed to bind callback server")?;
-    let addr = listener.local_addr()?;
-    let callback_url = format!("http://127.0.0.1:{}/callback", addr.port());
-
-    info!("OAuth callback server listening on {}", addr);
-
-    // Modify auth URL to include our callback URL if needed
-    let final_auth_url = inject_redirect_uri(auth_url, &callback_url)?;
-
-    // Create channel for result
-    let (tx, rx) = oneshot::channel();
-
-    let state_clone = state.map(|s| s.to_string());
-    let callback_state = Arc::new(tokio::sync::Mutex::new(Some(CallbackState {
-        result_tx: tx,
-        expected_state: state_clone,
-    })));
-
-    // Build the callback server
-    let app = Router::new()
-        .route("/callback", get(handle_callback))
-        .with_state(callback_state.clone());
-
-    // Spawn the server
-    let _server = AbortOnDrop(tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .map_err(|e| error!("Callback server error: {}", e))
-            .ok();
-    }));
-
-    // Show notification
-    show_notification("VPN Authentication", "Opening browser for SSO login...");
-
-    // Open browser
-    debug!("Opening browser to: {}", final_auth_url);
-    if let Err(e) = open::that(&final_auth_url) {
-        warn!("Failed to open browser: {}", e);
-        show_notification(
-            "VPN Authentication",
-            &format!("Please open: {}", final_auth_url),
-        );
-    }
-
-    // Wait for callback with timeout
-    let result = tokio::time::timeout(std::time::Duration::from_secs(AUTH_TIMEOUT_SECS), rx)
-        .await
-        .map_err(|_| anyhow!("Authentication timed out after {}s", AUTH_TIMEOUT_SECS))?
-        .map_err(|_| anyhow!("Authentication was cancelled"))??;
-
-    info!("OAuth authentication completed successfully");
-    show_notification("VPN Authentication", "Login successful!");
-
-    Ok(result)
-}
-
-/// Handle the OAuth callback
-async fn handle_callback(
-    State(state): State<Arc<tokio::sync::Mutex<Option<CallbackState>>>>,
-    Query(params): Query<CallbackParams>,
-    uri: axum::http::Uri,
-) -> impl IntoResponse {
-    debug!("Received OAuth callback: {:?}", params);
-
-    // Take the state (one-shot)
-    let callback_state = {
-        let mut guard = state.lock().await;
-        guard.take()
-    };
-
-    let Some(callback_state) = callback_state else {
-        return Html(error_page("Callback already processed"));
-    };
-
-    // Check for OAuth errors
-    if let Some(error) = params.error {
-        let msg = params.error_description.unwrap_or_else(|| error.clone());
-        let _ = callback_state
-            .result_tx
-            .send(Err(anyhow!("OAuth error: {}", msg)));
-        return Html(error_page(&msg));
-    }
-
-    // Extract the code/token
-    let code = params.code.or(params.token).or(params.access_token);
-
-    let Some(code) = code else {
-        let _ = callback_state
-            .result_tx
-            .send(Err(anyhow!("No code or token in callback")));
-        return Html(error_page("No authorization code received"));
-    };
-
-    // Verify state if expected
-    if let Some(expected) = &callback_state.expected_state {
-        if params.state.as_ref() != Some(expected) {
-            let _ = callback_state
-                .result_tx
-                .send(Err(anyhow!("State mismatch - possible CSRF attack")));
-            return Html(error_page("Security validation failed"));
-        }
-    }
-
-    let result = OAuthResult {
-        code,
-        state: params.state,
-        callback_url: uri.to_string(),
-    };
-
-    let _ = callback_state.result_tx.send(Ok(result));
-
-    Html(success_page().to_string())
-}
-
-/// Inject redirect_uri into auth URL if not present
-fn inject_redirect_uri(auth_url: &str, callback_url: &str) -> Result<String> {
-    let mut url = Url::parse(auth_url)?;
-
-    // Check if redirect_uri is already present
-    let has_redirect = url.query_pairs().any(|(k, _)| k == "redirect_uri");
-
-    if !has_redirect {
-        url.query_pairs_mut()
-            .append_pair("redirect_uri", callback_url);
-    }
-
-    Ok(url.to_string())
-}
-
 /// Show a desktop notification (non-blocking wrapper)
 fn show_notification(summary: &str, body: &str) {
     let summary = summary.to_string();
@@ -900,46 +677,21 @@ fn show_notification(summary: &str, body: &str) {
     });
 }
 
-/// HTML page for successful auth
-fn success_page() -> &'static str {
-    r#"<!DOCTYPE html>
-<html>
-<head>
-    <title>Authentication Successful</title>
-    <style>
-        body {
-            font-family: system-ui, -apple-system, sans-serif;
-            display: flex;
-            justify-content: center;
-            align-items: center;
-            height: 100vh;
-            margin: 0;
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+/// Escape text for inclusion in HTML. The error text comes from the
+/// callback's query string, i.e. from whoever opened the URL.
+fn html_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\'' => escaped.push_str("&#39;"),
+            _ => escaped.push(c),
         }
-        .container {
-            text-align: center;
-            background: white;
-            padding: 3rem;
-            border-radius: 1rem;
-            box-shadow: 0 10px 40px rgba(0,0,0,0.2);
-        }
-        .checkmark {
-            font-size: 4rem;
-            color: #10b981;
-        }
-        h1 { color: #1f2937; margin: 1rem 0 0.5rem; }
-        p { color: #6b7280; }
-    </style>
-</head>
-<body>
-    <div class="container">
-        <div class="checkmark">✓</div>
-        <h1>Authentication Successful</h1>
-        <p>You can close this window and return to your application.</p>
-    </div>
-    <script>setTimeout(() => window.close(), 3000);</script>
-</body>
-</html>"#
+    }
+    escaped
 }
 
 /// HTML page for auth errors
@@ -982,13 +734,22 @@ fn error_page(message: &str) -> String {
     </div>
 </body>
 </html>"#,
-        message
+        html_escape(message)
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_page_escapes_the_message() {
+        let page = error_page("<script>alert('x')</script> & \"more\"");
+        assert!(!page.contains("<script>"));
+        assert!(
+            page.contains("&lt;script&gt;alert(&#39;x&#39;)&lt;/script&gt; &amp; &quot;more&quot;")
+        );
+    }
 
     #[tokio::test]
     async fn abort_on_drop_releases_the_listening_port() {
