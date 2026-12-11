@@ -11,6 +11,7 @@
 #include <NetworkManagerQt/VpnSetting>
 
 #include <QFile>
+#include <QSaveFile>
 #include <QFileInfo>
 #include <QRegularExpression>
 #include <QStringList>
@@ -48,6 +49,64 @@ QStringList OpenVpnSsoUiPlugin::supportedFileExtensions() const
     return {QStringLiteral("*.ovpn"), QStringLiteral("*.conf")};
 }
 
+namespace
+{
+// One entry of the gateway override, as the service parses it
+// (src/config.rs parse_remotes): host[:port[:proto]], IPv6 in brackets.
+struct RemoteEntry {
+    QString host;
+    QString port;
+    QString proto;
+};
+
+RemoteEntry parseRemoteEntry(const QString &value)
+{
+    const QString entry = value.split(QRegularExpression(QStringLiteral("[,\\s]+")), Qt::SkipEmptyParts).value(0);
+    RemoteEntry result;
+    QString rest;
+    if (entry.startsWith(QLatin1Char('['))) {
+        const int close = entry.indexOf(QLatin1Char(']'));
+        if (close < 0) {
+            result.host = entry;
+            return result;
+        }
+        result.host = entry.mid(1, close - 1);
+        rest = entry.mid(close + 1);
+        if (rest.startsWith(QLatin1Char(':'))) {
+            rest = rest.mid(1);
+        }
+    } else if (entry.count(QLatin1Char(':')) > 2) {
+        result.host = entry; // bare IPv6 address
+        return result;
+    } else {
+        const int colon = entry.indexOf(QLatin1Char(':'));
+        result.host = colon < 0 ? entry : entry.left(colon);
+        rest = colon < 0 ? QString() : entry.mid(colon + 1);
+    }
+    const int colon = rest.indexOf(QLatin1Char(':'));
+    result.port = colon < 0 ? rest : rest.left(colon);
+    result.proto = colon < 0 ? QString() : rest.mid(colon + 1);
+    return result;
+}
+
+// Whether the file looks like an OpenVPN client configuration. The plugin
+// claims *.conf, which other VPN types (e.g. WireGuard) use as well.
+bool isOpenVpnConfig(const QString &fileName)
+{
+    QFile file(fileName);
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return false;
+    }
+    static const QRegularExpression directiveRe(QStringLiteral("^\\s*(client|remote|tls-client)\\b"));
+    while (!file.atEnd()) {
+        if (directiveRe.match(QString::fromUtf8(file.readLine())).hasMatch()) {
+            return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
 // Import deliberately stores only the source config-file path under the "config" data key.
 // Field extraction (remote/port/proto) is deferred to the Rust service (src/config.rs) at
 // connect time, and the widget's gateway/port/protocol fields are optional user overrides
@@ -56,6 +115,9 @@ VpnUiPlugin::ImportResult OpenVpnSsoUiPlugin::importConnectionSettings(const QSt
 {
     if (!QFile::exists(fileName)) {
         return ImportResult::fail(i18n("File not found: %1", fileName));
+    }
+    if (!isOpenVpnConfig(fileName)) {
+        return ImportResult::notImplemented();
     }
 
     const QFileInfo fileInfo(fileName);
@@ -110,9 +172,12 @@ VpnUiPlugin::ExportResult OpenVpnSsoUiPlugin::exportConnectionSettings(
     sourceFile.close();
 
     // Gateway/port/protocol overrides stashed by OpenVpnSsoSettingWidget::setting().
-    const QString remoteOverride = data.value(QStringLiteral("remote"));
-    const QString portOverride = data.value(QStringLiteral("port"));
-    const QString protoOverride = data.value(QStringLiteral("proto"));
+    // The gateway may carry its own port and protocol ("host:443:tcp"); the
+    // separate port/protocol fields win over those.
+    const RemoteEntry remoteEntry = parseRemoteEntry(data.value(QStringLiteral("remote")));
+    const QString remoteOverride = remoteEntry.host;
+    const QString portOverride = data.value(QStringLiteral("port"), remoteEntry.port);
+    const QString protoOverride = data.value(QStringLiteral("proto"), remoteEntry.proto);
 
     QString outputContents = sourceContents;
 
@@ -206,16 +271,13 @@ VpnUiPlugin::ExportResult OpenVpnSsoUiPlugin::exportConnectionSettings(
         outputContents = lines.join(QLatin1Char('\n'));
     }
 
-    if (QFile::exists(fileName)) {
-        QFile::remove(fileName);
-    }
-
-    QFile destFile(fileName);
-    if (!destFile.open(QIODevice::WriteOnly | QIODevice::Text)) {
+    // QSaveFile replaces the destination only once everything was written.
+    QSaveFile destFile(fileName);
+    const QByteArray output = outputContents.toUtf8();
+    if (!destFile.open(QIODevice::WriteOnly | QIODevice::Text) || destFile.write(output) != output.size()
+        || !destFile.commit()) {
         return ExportResult::fail(i18n("Failed to write configuration to: %1", fileName));
     }
-    destFile.write(outputContents.toUtf8());
-    destFile.close();
 
     return ExportResult::pass();
 }

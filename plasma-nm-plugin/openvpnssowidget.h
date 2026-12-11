@@ -25,6 +25,10 @@ public:
 private:
     Ui::OpenVpnSsoWidget *m_ui;
     NetworkManager::VpnSetting::Ptr m_setting;
+    // The loaded vpn.data and vpn.secrets. Keys this editor doesn't show
+    // (e.g. ca/cert/key of a connection imported with nmcli) are kept.
+    NMStringMap m_data;
+    NMStringMap m_secrets;
 };
 
 #endif // PLASMANM_OPENVPNSSO_WIDGET_H
