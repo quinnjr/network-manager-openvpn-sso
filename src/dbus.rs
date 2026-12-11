@@ -45,6 +45,19 @@ enum NMVpnPluginFailure {
     BadIpConfig = 2,
 }
 
+/// Errors of the VPN plugin interface, named as NetworkManager's
+/// (NM_VPN_PLUGIN_ERROR, "org.freedesktop.NetworkManager.VPN.Error.*").
+#[derive(Debug, zbus::DBusError)]
+#[zbus(prefix = "org.freedesktop.NetworkManager.VPN.Error")]
+pub enum VpnPluginError {
+    #[zbus(error)]
+    ZBus(zbus::Error),
+    /// The connection settings are unusable
+    BadArguments(String),
+    /// A connection is already being made or up
+    AlreadyStarted(String),
+}
+
 /// Shared plugin state
 pub struct PluginState {
     pub state: NMVpnServiceState,
@@ -90,13 +103,13 @@ impl VpnPlugin {
     async fn connect(
         &mut self,
         connection: HashMap<String, HashMap<String, OwnedVariant>>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), VpnPluginError> {
         info!("Connect called");
         debug!("Connection settings: {:?}", settings_keys(&connection));
 
         // Parse connection config
         let config = ConnectionConfig::from_nm_settings(&connection)
-            .map_err(|e| zbus::fdo::Error::Failed(e.to_string()))?;
+            .map_err(|e| VpnPluginError::BadArguments(e.to_string()))?;
 
         info!("Connecting to VPN: {} ({})", config.id, config.uuid);
 
@@ -106,11 +119,16 @@ impl VpnPlugin {
 
         let generation = {
             let mut state = self.inner_state.write().await;
-            // A connection that is still running ends here.
-            if let Some(previous) = state.stop_tx.replace(stop_tx) {
-                warn!("Connect called while connected; stopping the previous connection");
-                let _ = previous.send(());
+            // One connection at a time (supports-multiple-connections=false).
+            // NetworkManager tracks the plugin's signals, not connections, so
+            // replacing a running connection would leave it unaware that the
+            // previous one ended. libnm's plugins answer the same way.
+            if state.stop_tx.is_some() {
+                return Err(VpnPluginError::AlreadyStarted(
+                    "A VPN connection is already active".to_string(),
+                ));
             }
+            state.stop_tx = Some(stop_tx);
             state.generation += 1;
             state.state = NMVpnServiceState::Starting;
             state.generation
@@ -167,7 +185,7 @@ impl VpnPlugin {
         &mut self,
         connection: HashMap<String, HashMap<String, OwnedVariant>>,
         _details: HashMap<String, OwnedVariant>,
-    ) -> zbus::fdo::Result<()> {
+    ) -> Result<(), VpnPluginError> {
         self.connect(connection).await
     }
 
@@ -175,14 +193,14 @@ impl VpnPlugin {
     async fn need_secrets(
         &self,
         connection: HashMap<String, HashMap<String, OwnedVariant>>,
-    ) -> zbus::fdo::Result<String> {
+    ) -> Result<String, VpnPluginError> {
         info!("NeedSecrets called");
         debug!("Connection settings: {:?}", settings_keys(&connection));
 
         // Parse config to get connection UUID
         let config = ConnectionConfig::from_nm_settings(&connection).map_err(|e| {
             error!("Failed to parse connection config: {}", e);
-            zbus::fdo::Error::Failed(e.to_string())
+            VpnPluginError::BadArguments(e.to_string())
         })?;
 
         info!(
