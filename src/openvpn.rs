@@ -981,6 +981,19 @@ fn redact_tokens(line: &str) -> String {
     result
 }
 
+impl Drop for OpenVpnManager {
+    fn drop(&mut self) {
+        self.stop_browser_login();
+
+        if let Some(ref mut child) = self.process {
+            // Best effort cleanup
+            let _ = child.start_kill();
+        }
+        // Clean up socket
+        let _ = std::fs::remove_file(&self.socket_path);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1207,18 +1220,5 @@ mod tests {
     fn redact_tokens_leaves_marker_without_value_unchanged() {
         let line = ">STATE:1794002794,RECONNECTING,auth-failure (auth-token),,,,,";
         assert_eq!(redact_tokens(line), line);
-    }
-}
-
-impl Drop for OpenVpnManager {
-    fn drop(&mut self) {
-        self.stop_browser_login();
-
-        if let Some(ref mut child) = self.process {
-            // Best effort cleanup
-            let _ = child.start_kill();
-        }
-        // Clean up socket
-        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
