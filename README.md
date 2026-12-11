@@ -17,9 +17,12 @@ A NetworkManager VPN plugin that adds OAuth 2.0 / OIDC Single Sign-On (SSO) supp
 
 ### Arch Linux
 
+Install `networkmanager-openvpn-sso` from the AUR, or the packages from the releases:
+
 ```bash
-# From AUR or download from releases
-sudo pacman -U networkmanager-openvpn-sso-*.pkg.tar.zst
+sudo pacman -U networkmanager-openvpn-sso-[0-9]*.pkg.tar.zst
+# KDE Plasma network applet support (optional)
+sudo pacman -U networkmanager-openvpn-sso-plasma-*.pkg.tar.zst
 ```
 
 ### Debian / Ubuntu
@@ -49,7 +52,7 @@ sudo ./install.sh
 
 ### Importing an OpenVPN Configuration
 
-1. Import your `.ovpn` file using NetworkManager:
+1. Import your `.ovpn` file using NetworkManager. The import is done by NetworkManager's own OpenVPN plugin, so it must be installed (`networkmanager-openvpn` on Arch, `network-manager-openvpn` on Debian/Ubuntu, `NetworkManager-openvpn` on Fedora):
 
 ```bash
 nmcli connection import type openvpn file your-vpn-config.ovpn
@@ -75,9 +78,9 @@ Your default browser will open for SSO authentication. After successful login, t
 
 ### Using with Network Manager GUI
 
-#### GNOME
+#### GNOME and other desktops
 
-The VPN connection will appear in your system's network settings and can be activated from there. When connecting, your browser will open for authentication.
+There is no GNOME (GTK) editor plugin for this VPN type, so GNOME Settings and `nm-connection-editor` can't create or edit these connections. Create them with `nmcli` as above, and connect with `nmcli connection up` or the `vpn-sso-connect` helper (also in the application menu as "VPN SSO Connect").
 
 #### KDE Plasma
 
@@ -87,13 +90,12 @@ This project includes a native **plasma-nm UI plugin** that integrates directly 
 - Import `.ovpn` files directly through the Plasma UI
 - Connect and disconnect from the system tray network applet
 
-The plugin is built automatically during installation if KDE dependencies are available.
+On Arch Linux it is the separate package `networkmanager-openvpn-sso-plasma`; from source, see [Building from Source](#building-from-source). The Debian/Fedora packages and the release tarball don't include it.
 
 **If the plugin is not installed**, you can still use:
 
 1. **Command line**: `nmcli connection up "your-vpn-name"`
-2. **nm-connection-editor**: GTK-based GUI that works on KDE
-3. **vpn-sso-connect**: Helper script with KDialog integration (installed with this package)
+2. **vpn-sso-connect**: Helper script with KDialog integration (installed with this package)
 
 ## Requirements
 
@@ -101,6 +103,7 @@ The plugin is built automatically during installation if KDE dependencies are av
 - OpenVPN
 - D-Bus
 - A graphical session (for browser-based authentication)
+- NetworkManager's OpenVPN plugin, to import `.ovpn` files with `nmcli`
 
 ## Building from Source
 
@@ -126,13 +129,21 @@ sudo dnf install rust cargo dbus-devel openssl-devel pkg-config
 git clone https://github.com/quinnjr/network-manager-openvpn-sso.git
 cd network-manager-openvpn-sso
 cargo build --release
+
+# KDE Plasma network applet support (optional, needs the KDE packages above)
+cmake -B plasma-nm-plugin/build -S plasma-nm-plugin
+cmake --build plasma-nm-plugin/build
 ```
+
+Build as your normal user; `install.sh` only installs what was built.
 
 ### Install
 
 ```bash
 sudo ./install.sh
 ```
+
+`install.sh` installs under `/usr` by default. With `PREFIX` set to anything else (e.g. `sudo PREFIX=/usr/local ./install.sh`), the NetworkManager plugin file and the D-Bus policy go under `/etc`, the only other place NetworkManager and D-Bus read them from. Pass the same `PREFIX` to `uninstall.sh`.
 
 ### Uninstall
 
@@ -141,6 +152,8 @@ sudo ./uninstall.sh
 ```
 
 ## Configuration
+
+A connection either points at an OpenVPN config file (`vpn.data` key `config`, as created by the Plasma import; OpenVPN runs from that file's folder, so relative `ca`/`cert`/`key` paths work), or carries the individual settings that `nmcli connection import` writes. From those the plugin uses `remote`, `port`, `proto-tcp`, `dev`, `dev-type`, `tap-dev`, `ca`, `cert`, `key`, `ta`, `ta-dir`, `tls-crypt`, `tls-crypt-v2`, `tls-cipher`, `tls-version-min`, `tls-version-max`, `cipher`, `data-ciphers`, `data-ciphers-fallback`, `auth`, `remote-cert-tls`, `ns-cert-type`, `verify-x509-name`, `crl-verify-file`, `crl-verify-dir`, `extra-certs`, `comp-lzo`, `compress`, `allow-compression`, `tunnel-mtu`, `fragment-size`, `mssfix`, `reneg-seconds`, `ping`, `ping-exit`, `ping-restart`, `connect-timeout`, `float`, `remote-random` and `username`. Other settings are ignored; for those, point the connection at the `.ovpn` file instead.
 
 The plugin doesn't store session tokens. Each connection starts with a browser login, and the session then lasts as long as the server allows: OpenVPN renews it on renegotiation with the token the server issued (`auth-gen-token`). When the server rejects that token, the plugin ends the connection and NetworkManager reports it as failed; connect again to log in.
 
@@ -172,15 +185,17 @@ ip route | grep tun
 
 ### KDE Plasma shows "missing support" message
 
-This means the plasma-nm UI plugin is not installed. Rebuild with KDE dependencies available:
+This means the plasma-nm UI plugin is not installed. On Arch Linux, install `networkmanager-openvpn-sso-plasma`. From source, install the KDE build dependencies, build the plugin as your user and re-run the installer:
 
 ```bash
 # Arch Linux
 sudo pacman -S extra-cmake-modules qt6-base networkmanager-qt kio ki18n kcoreaddons plasma-nm
+cmake -B plasma-nm-plugin/build -S plasma-nm-plugin
+cmake --build plasma-nm-plugin/build
 sudo ./install.sh
 ```
 
-The VPN still works without the plugin—use `nmcli` or `nm-connection-editor` to connect.
+The VPN still works without the plugin—use `nmcli` or `vpn-sso-connect` to connect.
 
 ## How It Works
 

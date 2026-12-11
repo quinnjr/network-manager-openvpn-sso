@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
@@ -198,10 +199,13 @@ impl OpenVpnManager {
         // Same location as NetworkManager-openvpn's management socket: the openvpn
         // AppArmor profile (e.g. on Ubuntu) allows @{run}/NetworkManager/nm-openvpn-*
         // but denies creating the socket in /tmp.
-        let socket_path = PathBuf::from(format!(
-            "/run/NetworkManager/nm-openvpn-sso-{}.sock",
-            config.uuid
-        ));
+        //
+        // Every manager gets its own socket: a previous connection of the same
+        // profile may still be shutting down, and its cleanup removes its socket.
+        static INSTANCE: AtomicU64 = AtomicU64::new(0);
+        let instance = INSTANCE.fetch_add(1, Ordering::Relaxed);
+        let socket_path =
+            PathBuf::from(format!("{}-{}.sock", socket_prefix(&config.uuid), instance));
 
         Self {
             config,
@@ -265,12 +269,13 @@ impl OpenVpnManager {
         self.run_management_loop().await
     }
 
-    /// Kill any stale openvpn processes that reference our management socket path.
-    /// This handles the case where a previous connection attempt left orphan processes.
+    /// Kill any stale openvpn processes of this connection profile (any of its
+    /// management sockets). This handles the case where a previous connection
+    /// attempt left orphan processes.
     async fn kill_stale_openvpn_processes(&self) {
-        let socket_str = self.socket_path.to_string_lossy().to_string();
+        let socket_str = format!("{}-", socket_prefix(&self.config.uuid));
         match Command::new("pkill")
-            .args(["-f", &format!("openvpn.*{}", socket_str)])
+            .args(["-f", &format!("openvpn.*{}", regex_escape(&socket_str))])
             .output()
             .await
         {
@@ -328,14 +333,14 @@ impl OpenVpnManager {
         // State tracking
         // Environment of the last tunnel-up event (--management-up-down)
         let mut tunnel_env: HashMap<String, String> = HashMap::new();
-        let mut initial_auth_sent = false;
         let mut connected = false;
         // Why OpenVPN last restarted the connection (">STATE:...,RECONNECTING,<reason>")
         let mut reconnect_reason: Option<String> = None;
 
         // Send initial commands
+        // OpenVPN announces its startup hold (">HOLD:") to every client that
+        // connects, so the release is sent from the >HOLD handling below.
         writer.write_all(b"state on\n").await?;
-        writer.write_all(b"hold release\n").await?;
 
         self.event_tx
             .send(VpnEvent::State(VpnState::Starting))
@@ -366,195 +371,69 @@ impl OpenVpnManager {
             info!("MGMT: {}", redact_tokens(line));
 
             // Parse management interface messages
-            if line.starts_with(">PASSWORD:") {
-                // Password/auth required or auth-token received
-                let auth_type = line.strip_prefix(">PASSWORD:").unwrap().trim();
+            if let Some(request) = line.strip_prefix(">PASSWORD:") {
+                let request = request.trim();
 
                 // The server's session token (">PASSWORD:Auth-Token:..."). OpenVPN
                 // keeps it in memory and uses it on renegotiation by itself. We
                 // don't store it: a later connection presenting it would inherit
                 // this session's start time, and with it the server's expiry.
-                if auth_type.starts_with("Auth-Token:") {
+                if request.starts_with("Auth-Token:") {
                     continue;
                 }
 
-                // Once connected, a failed verification means the server
-                // rejected the session token on renegotiation. OpenVPN
-                // restarts the connection next; see the >HOLD handling.
-                if connected && auth_type.contains("Verification Failed") {
-                    warn!("Server rejected the session credentials");
-                    continue;
-                }
-
-                // Check if this is a verification failure (contains URL)
-                if auth_type.contains("Verification Failed") || auth_type.contains("AUTH_PENDING") {
-                    // Server is responding to our initial auth - look for URL
-                    if let Some(url) = extract_auth_url(auth_type) {
-                        info!("Found auth URL in verification response: {}", url);
-                        self.pending_auth_url = Some(url);
-                    }
-
-                    // Now handle the real SSO auth with the URL
-                    if let Some(url) = self.pending_auth_url.clone() {
-                        info!("Performing browser-based SSO authentication");
-                        self.event_tx
-                            .send(VpnEvent::AuthRequired {
-                                auth_url: Some(url.clone()),
-                            })
-                            .await
-                            .ok();
-
-                        if let Err(e) = self.start_browser_login(&url) {
-                            error!("SSO authentication failed: {}", e);
-                            return Err(anyhow!("Auth failed: {}", e));
-                        }
-                    } else {
-                        error!("Verification failed but no auth URL found in response");
-                        return Err(anyhow!(
-                            "Auth verification failed without providing SSO URL"
-                        ));
-                    }
-                    continue;
-                }
-
-                if auth_type.contains("Need") {
-                    // Check for web-auth URL in the message itself
-                    if let Some(url) = extract_auth_url(auth_type) {
-                        info!("Found auth URL in PASSWORD message: {}", url);
-                        self.pending_auth_url = Some(url);
-                    }
-
-                    // First time we get password request
-                    if !initial_auth_sent {
-                        info!(
-                            "Sending initial placeholder credentials to initiate TLS handshake..."
-                        );
-
-                        // Send placeholder credentials - the server should respond with SSO challenge
-                        // Use credentials from NM config or default "oauth"
-                        let username = self.config.username.as_deref().unwrap_or("oauth");
-                        let password = self.config.password.as_deref().unwrap_or("oauth");
-
-                        writer
-                            .write_all(format!("username \"Auth\" \"{}\"\n", username).as_bytes())
-                            .await?;
-                        writer
-                            .write_all(format!("password \"Auth\" \"{}\"\n", password).as_bytes())
-                            .await?;
-                        writer.flush().await?;
-
-                        initial_auth_sent = true;
-                        info!("Sent placeholder credentials, waiting for server response...");
-
-                        // Now wait for server response - it should send back AUTH_PENDING or WEB_AUTH
-                        let wait_start = std::time::Instant::now();
-                        let max_wait = std::time::Duration::from_secs(60); // Longer timeout for TLS + server response
-
-                        while self.pending_auth_url.is_none() && wait_start.elapsed() < max_wait {
-                            // Try to read more messages with a short timeout
-                            let mut next_line = String::new();
-                            match tokio::time::timeout(
-                                std::time::Duration::from_millis(500),
-                                reader.read_line(&mut next_line),
-                            )
-                            .await
-                            {
-                                Ok(Ok(n)) if n > 0 => {
-                                    let next_line = next_line.trim();
-                                    info!("MGMT (waiting for SSO): {}", redact_tokens(next_line));
-
-                                    // Check for INFO or INFOMSG with auth URL
-                                    if next_line.starts_with(">INFO:")
-                                        || next_line.starts_with(">INFOMSG:")
-                                    {
-                                        let info = next_line
-                                            .strip_prefix(">INFO:")
-                                            .or_else(|| next_line.strip_prefix(">INFOMSG:"))
-                                            .unwrap_or(next_line);
-                                        info!("Server INFO/MSG: {}", redact_tokens(info));
-                                        if let Some(url) = extract_auth_url(info) {
-                                            info!("Received auth URL from server: {}", url);
-                                            self.pending_auth_url = Some(url);
-                                        }
-                                    }
-                                    // Check for PASSWORD verification failure with URL
-                                    else if next_line.starts_with(">PASSWORD:Verification Failed")
-                                    {
-                                        info!("Auth verification failed - checking for SSO URL");
-                                        if let Some(url) = extract_auth_url(next_line) {
-                                            info!(
-                                                "Found auth URL in verification failure: {}",
-                                                url
-                                            );
-                                            self.pending_auth_url = Some(url);
-                                        }
-                                    }
-                                    // Check for state that indicates connected (no SSO needed)
-                                    else if next_line.contains(">STATE:")
-                                        && next_line.contains(",CONNECTED,")
-                                    {
-                                        info!("Connection established without SSO");
-                                        break;
-                                    }
-                                    // Also check any line for WEB_AUTH URL pattern
-                                    else if next_line.contains("WEB_AUTH::") {
-                                        if let Some(url) = extract_auth_url(next_line) {
-                                            info!("Found auth URL in message: {}", url);
-                                            self.pending_auth_url = Some(url);
-                                        }
-                                    }
-                                    // Auth password entered is not the end - server may still send SSO URL
-                                    // so we continue waiting
-                                }
-                                Ok(Ok(_)) => break, // Connection closed
-                                Ok(Err(e)) => {
-                                    warn!("Error reading during SSO wait: {}", e);
-                                    break;
-                                }
-                                Err(_) => continue, // Timeout, keep waiting
-                            }
-                        }
-
-                        // If we got an auth URL, do browser auth
-                        if let Some(url) = self.pending_auth_url.clone() {
-                            info!("Got SSO URL, starting browser authentication");
-                            self.event_tx
-                                .send(VpnEvent::AuthRequired {
-                                    auth_url: Some(url.clone()),
-                                })
-                                .await
-                                .ok();
-
-                            if let Err(e) = self.start_browser_login(&url) {
-                                error!("SSO authentication failed: {}", e);
-                                return Err(anyhow!("Auth failed: {}", e));
-                            }
-                        } else if wait_start.elapsed() >= max_wait {
-                            warn!(
-                                "Timeout waiting for SSO URL from server after {:?}",
-                                wait_start.elapsed()
-                            );
-                            // Server might not support SSO or accepted placeholder credentials
-                            info!("Server did not send SSO URL - may have accepted placeholder or not configured for SSO");
-                        }
+                if request.starts_with("Verification Failed") {
+                    // Once connected, a failed verification means the server
+                    // rejected the session token on renegotiation. OpenVPN
+                    // restarts the connection next; see the >HOLD handling.
+                    if connected {
+                        warn!("Server rejected the session credentials");
                         continue;
                     }
+                    // Before that, it is AUTH_FAILED: OpenVPN (without
+                    // --auth-retry) exits next, so a login URL in the message
+                    // could not be used any more. Web logins arrive as
+                    // AUTH_PENDING/WEB_AUTH/OPEN_URL instead.
+                    return Err(anyhow!(
+                        "The server rejected the login ({})",
+                        redact_tokens(request)
+                    ));
+                }
 
-                    // If we already sent initial auth and get another password request,
-                    // it means the server wants SSO credentials
-                    let auth_url = self.pending_auth_url.clone();
+                if let Some(prompt) = PasswordPrompt::parse(request) {
+                    if prompt.kind != "Auth" {
+                        return Err(anyhow!(
+                            "OpenVPN asks for the '{}' password, which this plugin cannot supply",
+                            prompt.kind
+                        ));
+                    }
+                    // A login URL may come with the request itself.
+                    if let Some(url) = extract_auth_url(request) {
+                        self.pending_auth_url = Some(url);
+                    }
 
-                    self.event_tx
-                        .send(VpnEvent::AuthRequired {
-                            auth_url: auth_url.clone(),
-                        })
-                        .await
-                        .ok();
+                    // Answer with the configured credentials, or placeholders:
+                    // the server replies with the web login (WEB_AUTH/OPEN_URL),
+                    // which arrives as a separate message.
+                    let username = self.config.username.as_deref().unwrap_or("oauth");
+                    let password = self.config.password.as_deref().unwrap_or("oauth");
+                    if prompt.wants_username {
+                        writer
+                            .write_all(
+                                format!("username \"Auth\" {}\n", mgmt_quote(username)?).as_bytes(),
+                            )
+                            .await?;
+                    }
+                    writer
+                        .write_all(
+                            format!("password \"Auth\" {}\n", mgmt_quote(password)?).as_bytes(),
+                        )
+                        .await?;
+                    writer.flush().await?;
+                    info!("Sent credentials, waiting for the server's login request");
 
-                    // Attempt authentication
-                    if let Err(e) = self.handle_auth(auth_url.as_deref()).await {
-                        error!("Authentication failed: {}", e);
-                        return Err(anyhow!("Auth failed: {}", e));
+                    if let Some(url) = self.pending_auth_url.clone() {
+                        self.begin_login(&url).await;
                     }
                 }
             } else if line.starts_with(">STATE:") {
@@ -591,17 +470,7 @@ impl OpenVpnManager {
                             if let Some(url) = extract_open_url(&full_state) {
                                 info!("Received SSO auth URL from AUTH_PENDING: {}", url);
                                 self.pending_auth_url = Some(url.clone());
-                                self.event_tx
-                                    .send(VpnEvent::AuthRequired {
-                                        auth_url: Some(url.clone()),
-                                    })
-                                    .await
-                                    .ok();
-
-                                // Start localhost callback server + open browser for SSO
-                                if let Err(e) = self.start_browser_login(&url) {
-                                    error!("Failed to start SSO login: {}", e);
-                                }
+                                self.begin_login(&url).await;
                             } else {
                                 warn!(
                                     "AUTH_PENDING state but no OPEN_URL found in: {}",
@@ -685,43 +554,24 @@ impl OpenVpnManager {
                     .unwrap_or(line);
                 info!("Server INFO: {}", redact_tokens(info));
 
-                // Check for auth URL
                 if let Some(url) = extract_auth_url(info) {
                     info!("Received auth URL from server: {}", url);
                     self.pending_auth_url = Some(url.clone());
-                    self.event_tx
-                        .send(VpnEvent::AuthRequired {
-                            auth_url: Some(url.clone()),
-                        })
-                        .await
-                        .ok();
-
-                    // If we haven't already started SSO, open browser now
-                    if !self.sso_auth_initiated {
-                        info!("Server sent SSO URL, opening browser");
-                        self.sso_auth_initiated = true;
-                        if let Err(e) = crate::oauth::authenticate(&url, None).await {
-                            warn!("Failed to open browser for SSO: {}", e);
-                        }
-                    }
+                    self.begin_login(&url).await;
                 }
             } else if line.starts_with(">HOLD:") {
-                // With --management-hold OpenVPN waits for "hold release" after
-                // every restart, not only at startup. The startup hold was
-                // released above already.
-                if connected {
-                    if let Some(reason) = reconnect_reason.as_deref().filter(|r| needs_new_login(r))
-                    {
-                        // Reconnecting would only resend the rejected token;
-                        // the user has to log in again in the browser.
-                        return Err(anyhow!(
-                            "The server ended the VPN session ({}); connect again to log in",
-                            reason
-                        ));
-                    }
-                    info!("Releasing hold so OpenVPN reconnects");
-                    writer.write_all(b"hold release\n").await?;
+                // With --management-hold OpenVPN waits for "hold release" at
+                // startup and after every restart, before or after the tunnel
+                // came up.
+                if let Some(reason) = reconnect_reason.as_deref().filter(|r| needs_new_login(r)) {
+                    // Reconnecting would only resend the rejected credentials;
+                    // the user has to log in again in the browser.
+                    return Err(anyhow!(
+                        "The server ended the VPN session ({}); connect again to log in",
+                        reason
+                    ));
                 }
+                writer.write_all(b"hold release\n").await?;
             } else if line.starts_with(">BYTECOUNT:") {
                 // Byte count - connection is active
             } else if line.starts_with("SUCCESS:") {
@@ -744,26 +594,19 @@ impl OpenVpnManager {
         Ok(())
     }
 
-    /// Handle authentication request (fallback for when no SSO URL is available)
-    async fn handle_auth(&mut self, auth_url: Option<&str>) -> Result<()> {
-        info!("Starting browser authentication");
-
-        // Check if we have an auth URL
-        let url = match auth_url {
-            Some(url) => {
-                info!("Using auth URL: {}", url);
-                url
-            }
-            None => {
-                return Err(anyhow!(
-                    "Browser authentication required but no auth URL received from server. \
-                     The OpenVPN server must be configured to send a web-auth URL."
-                ));
-            }
-        };
-
-        // Perform SSO auth with the URL
-        self.start_browser_login(url)
+    /// Report the login URL and start the browser login for it (once). A URL
+    /// that can't be used is logged; the server's answer (or its timeout)
+    /// decides the outcome either way.
+    async fn begin_login(&mut self, url: &str) {
+        self.event_tx
+            .send(VpnEvent::AuthRequired {
+                auth_url: Some(url.to_string()),
+            })
+            .await
+            .ok();
+        if let Err(e) = self.start_browser_login(url) {
+            error!("Cannot start the browser login: {}", e);
+        }
     }
 
     /// Start the browser-based SSO login in a background task.
@@ -790,16 +633,11 @@ impl OpenVpnManager {
 
         info!("Starting SSO authentication with URL: {}", auth_url);
 
-        // Extract the VPN server host from the auth URL for later POSTing
-        // auth_url looks like: http://34.214.23.25:9000/auth/start?state=...
+        // The login completes at /auth/complete on the server that issued the
+        // URL (same scheme, host and port).
         let server_base_url = match url::Url::parse(auth_url) {
-            Ok(u) => format!(
-                "{}://{}:{}",
-                u.scheme(),
-                u.host_str().unwrap_or(""),
-                u.port().unwrap_or(9000)
-            ),
-            Err(_) => return Err(anyhow!("Invalid auth URL: {}", auth_url)),
+            Ok(u) if u.has_host() => u.origin().ascii_serialization(),
+            _ => return Err(anyhow!("Invalid auth URL: {}", auth_url)),
         };
 
         self.sso_auth_initiated = true;
@@ -814,10 +652,14 @@ impl OpenVpnManager {
     }
 
     /// Stop a running browser login task (and its localhost callback server).
+    /// A later login request (e.g. after the server ended the session) may
+    /// open the browser again.
     fn stop_browser_login(&mut self) {
         if let Some(task) = self.sso_task.take() {
             task.abort();
         }
+        self.sso_auth_initiated = false;
+        self.pending_auth_url = None;
     }
 
     /// Disconnect the VPN
@@ -831,14 +673,15 @@ impl OpenVpnManager {
             if let Ok(stream) = UnixStream::connect(&self.socket_path).await {
                 let (_, mut writer) = stream.into_split();
                 let _ = writer.write_all(b"signal SIGTERM\n").await;
-
-                // Give it a moment to shut down gracefully
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
 
-            // Force kill if still running
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            // Give it a moment to shut down gracefully, then force it
+            let graceful =
+                tokio::time::timeout(std::time::Duration::from_secs(2), child.wait()).await;
+            if !matches!(graceful, Ok(Ok(_))) {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
 
             self.process = None;
         }
@@ -868,6 +711,63 @@ impl OpenVpnManager {
     }
 }
 
+/// A credential request (">PASSWORD:Need 'Auth' username/password").
+#[derive(Debug, PartialEq, Eq)]
+struct PasswordPrompt<'a> {
+    /// What the password is for: "Auth", "Private Key", "HTTP Proxy", ...
+    kind: &'a str,
+    /// Whether a username is asked for as well
+    wants_username: bool,
+}
+
+impl<'a> PasswordPrompt<'a> {
+    fn parse(request: &'a str) -> Option<Self> {
+        let rest = request.strip_prefix("Need '")?;
+        let (kind, rest) = rest.split_once('\'')?;
+        Some(Self {
+            kind,
+            wants_username: rest.trim_start().starts_with("username/password"),
+        })
+    }
+}
+
+/// Quote a value for a management interface command, escaping backslashes
+/// and double quotes. Line breaks would end the command, so they are refused.
+fn mgmt_quote(value: &str) -> Result<String> {
+    if value.contains(['\n', '\r', '\0']) {
+        return Err(anyhow!("Credentials must not contain line breaks"));
+    }
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for c in value.chars() {
+        if c == '\\' || c == '"' {
+            quoted.push('\\');
+        }
+        quoted.push(c);
+    }
+    quoted.push('"');
+    Ok(quoted)
+}
+
+/// Common start of the management socket paths of a connection profile, in
+/// the same location as NetworkManager-openvpn's: the openvpn AppArmor profile
+/// (e.g. on Ubuntu) allows @{run}/NetworkManager/nm-openvpn-* but denies /tmp.
+fn socket_prefix(uuid: &str) -> String {
+    format!("/run/NetworkManager/nm-openvpn-sso-{}", uuid)
+}
+
+/// Escape regex metacharacters for pkill's pattern.
+fn regex_escape(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for c in text.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped
+}
+
 /// Whether OpenVPN restarted the connection because the server rejected our
 /// credentials (">STATE:...,RECONNECTING,auth-failure (auth-token)"), so only a
 /// new browser login can bring the tunnel back.
@@ -877,12 +777,16 @@ fn needs_new_login(reconnect_reason: &str) -> bool {
 
 /// Extract OPEN_URL from an OpenVPN AUTH_PENDING state message.
 /// The state details may look like: "timeout 120,OPEN_URL:http://host:port/path?query"
+/// and are comma separated, so the URL ends at a comma there.
 fn extract_open_url(message: &str) -> Option<String> {
+    extract_open_url_until(message, |c| c == ',' || c.is_whitespace())
+}
+
+fn extract_open_url_until(message: &str, is_end: impl Fn(char) -> bool) -> Option<String> {
     if let Some(pos) = message.find("OPEN_URL:") {
         let url_start = pos + "OPEN_URL:".len();
-        // URL ends at comma, whitespace, or end of string
         let url_end = message[url_start..]
-            .find(|c: char| c == ',' || c.is_whitespace())
+            .find(is_end)
             .map(|i| url_start + i)
             .unwrap_or(message.len());
         let url = &message[url_start..url_end];
@@ -896,18 +800,20 @@ fn extract_open_url(message: &str) -> Option<String> {
 /// Extract auth URL from OpenVPN message
 fn extract_auth_url(message: &str) -> Option<String> {
     // Look for common patterns in web-auth messages
-    // Pattern 1: WEB_AUTH::<url>
-    if let Some(start) = message.find("WEB_AUTH::") {
-        let url_start = start + "WEB_AUTH::".len();
-        let url_end = message[url_start..]
-            .find(|c: char| c.is_whitespace())
-            .map(|i| url_start + i)
-            .unwrap_or(message.len());
-        return Some(message[url_start..url_end].to_string());
+    // Pattern 1: WEB_AUTH:<flags>:<url>, flags possibly empty ("WEB_AUTH::<url>")
+    if let Some(start) = message.find("WEB_AUTH:") {
+        let rest = &message[start + "WEB_AUTH:".len()..];
+        if let Some((_flags, url)) = rest.split_once(':') {
+            let url = url.split_whitespace().next().unwrap_or("");
+            if !url.is_empty() {
+                return Some(url.to_string());
+            }
+        }
     }
 
-    // Pattern 1b: OPEN_URL:http://... (from AUTH_PENDING state or control message)
-    if let Some(url) = extract_open_url(message) {
+    // Pattern 1b: OPEN_URL:http://... in a message of its own (">INFOMSG:"),
+    // where a comma belongs to the URL (e.g. in its query)
+    if let Some(url) = extract_open_url_until(message, char::is_whitespace) {
         return Some(url);
     }
 
@@ -1162,6 +1068,43 @@ mod tests {
         assert_eq!(extract_auth_url(msg), None);
     }
 
+    // -- PasswordPrompt / mgmt_quote ---------------------------------------
+
+    #[test]
+    fn password_prompt_parses_kind_and_username() {
+        assert_eq!(
+            PasswordPrompt::parse("Need 'Auth' username/password"),
+            Some(PasswordPrompt {
+                kind: "Auth",
+                wants_username: true
+            })
+        );
+        assert_eq!(
+            PasswordPrompt::parse("Need 'Private Key' password"),
+            Some(PasswordPrompt {
+                kind: "Private Key",
+                wants_username: false
+            })
+        );
+        assert_eq!(PasswordPrompt::parse("Verification Failed: 'Auth'"), None);
+    }
+
+    #[test]
+    fn mgmt_quote_escapes_quotes_and_backslashes() {
+        assert_eq!(mgmt_quote("oauth").unwrap(), "\"oauth\"");
+        assert_eq!(mgmt_quote(r#"a"b\c"#).unwrap(), r#""a\"b\\c""#);
+        assert!(mgmt_quote("a\nhold release").is_err());
+    }
+
+    #[test]
+    fn extract_auth_url_finds_web_auth_url_with_flags() {
+        let msg = "WEB_AUTH:proxy,hidden:https://sso.example.com/login?x=1";
+        assert_eq!(
+            extract_auth_url(msg),
+            Some("https://sso.example.com/login?x=1".to_string())
+        );
+    }
+
     // -- needs_new_login ----------------------------------------------------
 
     #[test]
@@ -1181,6 +1124,20 @@ mod tests {
             extract_open_url(msg),
             Some("http://host:9000/auth".to_string())
         );
+    }
+
+    #[test]
+    fn extract_auth_url_keeps_commas_of_an_infomsg_open_url() {
+        let msg = "OPEN_URL:https://sso.example.com/login?scope=a,b&x=1";
+        assert_eq!(
+            extract_auth_url(msg),
+            Some("https://sso.example.com/login?scope=a,b&x=1".to_string())
+        );
+    }
+
+    #[test]
+    fn regex_escape_escapes_metacharacters() {
+        assert_eq!(regex_escape("/run/a.b-1"), "/run/a\\.b-1");
     }
 
     #[test]

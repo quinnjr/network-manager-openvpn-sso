@@ -64,8 +64,10 @@ extended-description = """\
 A NetworkManager VPN plugin that adds OAuth 2.0 / OIDC Single Sign-On \
 support for OpenVPN connections. Features include browser-based SSO \
 authentication, automatic OAuth configuration discovery from OpenVPN \
-servers, session token caching, and desktop notifications."""
+servers, and desktop notifications."""
 depends = "$auto, openvpn, network-manager"
+# Needed to import .ovpn files with nmcli
+suggests = "network-manager-openvpn"
 section = "net"
 priority = "optional"
 assets = [
@@ -93,3 +95,7 @@ assets = [
 [package.metadata.generate-rpm.requires]
 NetworkManager = "*"
 openvpn = "*"
+
+# Needed to import .ovpn files with nmcli
+[package.metadata.generate-rpm.recommends]
+NetworkManager-openvpn = "*"

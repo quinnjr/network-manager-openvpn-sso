@@ -2,7 +2,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Joseph R. Quinn
 #
-# Install script for nm-openvpn-sso NetworkManager plugin
+# Install script for nm-openvpn-sso NetworkManager plugin.
+#
+# Works from a release tarball (prebuilt binary next to this script) and from
+# a source checkout after "cargo build --release" (and, for KDE Plasma, the
+# plasma-nm plugin build). It never builds anything itself: building as root
+# would need root's Rust toolchain and leave root-owned build directories.
 
 set -euo pipefail
 
@@ -14,86 +19,93 @@ NC='\033[0m' # No Color
 
 info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-error() { echo -e "${RED}[ERROR]${NC} $1"; exit 1; }
+error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+    exit 1
+}
 
 # Check if running as root
 if [[ $EUID -ne 0 ]]; then
-   error "This script must be run as root (use sudo)"
+    error "This script must be run as root (use sudo)"
 fi
 
-# Detect installation prefix
+cd "$(dirname "$0")"
+
+# Installation prefix
 PREFIX="${PREFIX:-/usr}"
 LIBDIR="${LIBDIR:-$PREFIX/lib}"
 SYSCONFDIR="${SYSCONFDIR:-/etc}"
 
-# Paths
-NM_VPN_DIR="$LIBDIR/NetworkManager/VPN"
-NM_PLUGIN_DIR="$LIBDIR"
-DBUS_SYSTEM_CONF="$PREFIX/share/dbus-1/system.d"
+# NetworkManager reads VPN plugin files only from /usr/lib/NetworkManager/VPN
+# and /etc/NetworkManager/VPN; the system bus reads policies only from
+# /usr/share/dbus-1/system.d and /etc/dbus-1/system.d. Outside /usr, use /etc.
+if [[ "$PREFIX" == "/usr" ]]; then
+    NM_VPN_DIR="/usr/lib/NetworkManager/VPN"
+    DBUS_SYSTEM_CONF="/usr/share/dbus-1/system.d"
+else
+    NM_VPN_DIR="$SYSCONFDIR/NetworkManager/VPN"
+    DBUS_SYSTEM_CONF="$SYSCONFDIR/dbus-1/system.d"
+fi
+SERVICE_BINARY="$LIBDIR/nm-openvpn-sso-service"
 DESKTOP_DIR="$PREFIX/share/applications"
 BIN_DIR="$PREFIX/bin"
 
-# Build the project
-info "Building nm-openvpn-sso..."
-if command -v cargo &> /dev/null; then
-    cargo build --release
+# Locate the files: release tarball layout first, then the source checkout
+if [[ -f nm-openvpn-sso-service ]]; then
+    BINARY="nm-openvpn-sso-service"
+elif [[ -f target/release/nm-openvpn-sso-service ]]; then
+    BINARY="target/release/nm-openvpn-sso-service"
 else
-    error "Cargo not found. Please install Rust: https://rustup.rs/"
+    error "nm-openvpn-sso-service not found. In a source checkout, build it first as your user: cargo build --release"
 fi
-
-BINARY="target/release/nm-openvpn-sso-service"
-if [[ ! -f "$BINARY" ]]; then
-    error "Build failed - binary not found"
-fi
-
-# Create directories
-info "Creating directories..."
-mkdir -p "$NM_VPN_DIR"
-mkdir -p "$NM_PLUGIN_DIR"
-mkdir -p "$DBUS_SYSTEM_CONF"
-mkdir -p "$DESKTOP_DIR"
-mkdir -p "$BIN_DIR"
+[[ -d data ]] || error "data/ directory not found next to install.sh"
 
 # Install binary
-info "Installing binary to $NM_PLUGIN_DIR..."
-install -m 755 "$BINARY" "$NM_PLUGIN_DIR/nm-openvpn-sso-service"
+info "Installing $SERVICE_BINARY..."
+install -Dm755 "$BINARY" "$SERVICE_BINARY"
 
 # Older versions cached session tokens here; nothing uses them anymore
 rm -rf /var/lib/nm-openvpn-sso
 
-# Install NetworkManager plugin file
-info "Installing NetworkManager plugin configuration..."
-install -m 644 data/nm-openvpn-sso-service.name "$NM_VPN_DIR/"
+# Install NetworkManager plugin file, pointing at the installed binary
+info "Installing NetworkManager plugin configuration to $NM_VPN_DIR..."
+mkdir -p "$NM_VPN_DIR"
+sed "s|^program=.*|program=$SERVICE_BINARY|" data/nm-openvpn-sso-service.name \
+    >"$NM_VPN_DIR/nm-openvpn-sso-service.name"
+chmod 644 "$NM_VPN_DIR/nm-openvpn-sso-service.name"
 
 # Install D-Bus policy
-info "Installing D-Bus policy..."
-install -m 644 data/org.freedesktop.NetworkManager.openvpn-sso.conf "$DBUS_SYSTEM_CONF/"
+info "Installing D-Bus policy to $DBUS_SYSTEM_CONF..."
+install -Dm644 data/org.freedesktop.NetworkManager.openvpn-sso.conf \
+    "$DBUS_SYSTEM_CONF/org.freedesktop.NetworkManager.openvpn-sso.conf"
 
 # Install helper script
 info "Installing VPN helper script..."
-install -m 755 data/vpn-sso-connect.sh "$BIN_DIR/vpn-sso-connect"
+install -Dm755 data/vpn-sso-connect.sh "$BIN_DIR/vpn-sso-connect"
 
 # Install desktop file
 info "Installing desktop entry..."
-install -m 644 data/vpn-sso-connect.desktop "$DESKTOP_DIR/"
+install -Dm644 data/vpn-sso-connect.desktop "$DESKTOP_DIR/vpn-sso-connect.desktop"
 
-# Build and install plasma-nm plugin if KDE dependencies are available
+# Install the plasma-nm plugin if it was built
+PLASMA_PLUGIN="plasma-nm-plugin/build/plasmanetworkmanagement_openvpnssoui.so"
 PLASMA_INSTALLED=false
-if command -v cmake &> /dev/null && pkg-config --exists "KF6NetworkManagerQt" 2>/dev/null && [[ -f "$LIBDIR/libplasmanm_editor.so" ]]; then
-    info "Building plasma-nm plugin for KDE Plasma..."
-    cmake -B plasma-nm-plugin/build -S plasma-nm-plugin 2>/dev/null
-    if cmake --build plasma-nm-plugin/build 2>/dev/null; then
-        PLASMA_PLUGIN_DIR="$LIBDIR/qt6/plugins/plasma/network/vpn"
-        mkdir -p "$PLASMA_PLUGIN_DIR"
-        install -m 755 plasma-nm-plugin/build/plasmanetworkmanagement_openvpnssoui.so "$PLASMA_PLUGIN_DIR/"
-        info "Plasma-nm plugin installed."
-        PLASMA_INSTALLED=true
-    else
-        warn "Failed to build plasma-nm plugin (KDE integration will not be available)."
+if [[ -f "$PLASMA_PLUGIN" ]]; then
+    QT_PLUGIN_DIR=""
+    for qtpaths in qtpaths6 qtpaths-qt6 /usr/lib/qt6/bin/qtpaths; do
+        if command -v "$qtpaths" &>/dev/null; then
+            QT_PLUGIN_DIR="$("$qtpaths" --query QT_INSTALL_PLUGINS 2>/dev/null || true)"
+            [[ -n "$QT_PLUGIN_DIR" ]] && break
+        fi
+    done
+    if [[ -z "$QT_PLUGIN_DIR" ]]; then
+        QT_PLUGIN_DIR="$LIBDIR/qt6/plugins"
+        warn "qtpaths6 not found; assuming Qt plugins live in $QT_PLUGIN_DIR"
     fi
-else
-    warn "KDE dependencies not found - skipping plasma-nm plugin build."
-    warn "KDE Plasma users: install extra-cmake-modules, qt6-base, networkmanager-qt, kio, ki18n, kcoreaddons, plasma-nm and re-run."
+    info "Installing plasma-nm plugin to $QT_PLUGIN_DIR/plasma/network/vpn..."
+    install -Dm755 "$PLASMA_PLUGIN" \
+        "$QT_PLUGIN_DIR/plasma/network/vpn/plasmanetworkmanagement_openvpnssoui.so"
+    PLASMA_INSTALLED=true
 fi
 
 # Reload daemons
@@ -112,7 +124,7 @@ info "Installation complete!"
 echo ""
 echo "The OpenVPN SSO plugin is now available in NetworkManager."
 echo ""
-echo "To add a VPN connection:"
+echo "To add a VPN connection (needs NetworkManager's OpenVPN plugin for the import):"
 echo "  nmcli connection import type openvpn file your-config.ovpn"
 echo "  nmcli connection modify \"connection-name\" vpn.service-type org.freedesktop.NetworkManager.openvpn-sso"
 echo ""
@@ -120,8 +132,9 @@ echo "To connect:"
 echo "  nmcli connection up \"connection-name\""
 echo ""
 echo "Or use the 'VPN SSO Connect' app from your application menu."
-if [[ "$PLASMA_INSTALLED" != "true" ]]; then
+if [[ "$PLASMA_INSTALLED" != "true" && -d plasma-nm-plugin ]]; then
     echo ""
     echo "Note: KDE Plasma users may see 'missing support' in the network applet."
-    echo "Install KDE dependencies and re-run to enable native Plasma integration."
+    echo "To add Plasma integration, build the plugin as your user and re-run this script:"
+    echo "  cmake -B plasma-nm-plugin/build -S plasma-nm-plugin && cmake --build plasma-nm-plugin/build"
 fi

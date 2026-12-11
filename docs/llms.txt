@@ -2,7 +2,7 @@
 
 > A NetworkManager VPN plugin that adds OAuth 2.0 / OIDC Single Sign-On (SSO) support for OpenVPN connections.
 
-NetworkManager OpenVPN SSO enables browser-based SSO authentication for OpenVPN connections on Linux desktops. It integrates directly with NetworkManager so VPN connections can be managed through standard network applets (GNOME, KDE Plasma) or the command line. When a connection is initiated, the plugin discovers the OAuth/OIDC endpoint from the OpenVPN server, opens the user's browser for authentication, and completes the VPN tunnel automatically once login succeeds.
+NetworkManager OpenVPN SSO enables browser-based SSO authentication for OpenVPN connections on Linux desktops. It integrates directly with NetworkManager so VPN connections can be managed through the KDE Plasma network applet, the bundled vpn-sso-connect helper, or the command line. When a connection is initiated, the plugin discovers the OAuth/OIDC endpoint from the OpenVPN server, opens the user's browser for authentication, and completes the VPN tunnel automatically once login succeeds.
 
 ## Links
 
@@ -13,9 +13,8 @@ NetworkManager OpenVPN SSO enables browser-based SSO authentication for OpenVPN 
 
 - Browser-based SSO authentication via OAuth 2.0 / OIDC
 - Automatic OAuth discovery from the OpenVPN server
-- Session token caching for connection maintenance
 - Desktop notifications for connection status
-- Full NetworkManager integration (GNOME and KDE Plasma network applets)
+- Full NetworkManager integration (nmcli, KDE Plasma network applet)
 - Native KDE Plasma plasma-nm UI plugin
 - Packages for Arch Linux, Debian/Ubuntu, Fedora/RHEL, and generic Linux tarballs
 
@@ -23,7 +22,9 @@ NetworkManager OpenVPN SSO enables browser-based SSO authentication for OpenVPN 
 
 ```bash
 # Arch Linux
-sudo pacman -U networkmanager-openvpn-sso-*.pkg.tar.zst
+sudo pacman -U networkmanager-openvpn-sso-[0-9]*.pkg.tar.zst
+# KDE Plasma applet support (optional)
+sudo pacman -U networkmanager-openvpn-sso-plasma-*.pkg.tar.zst
 
 # Debian / Ubuntu
 sudo dpkg -i networkmanager-openvpn-sso_*_amd64.deb
