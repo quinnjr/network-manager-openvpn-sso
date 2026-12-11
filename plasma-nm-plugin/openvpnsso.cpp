@@ -59,6 +59,22 @@ struct RemoteEntry {
     QString proto;
 };
 
+// An unbracketed IPv6 address rather than "host:port:proto": three or more
+// colons, or two where the middle part is not a port number ("fe80::1").
+bool isBareIpv6(const QString &entry)
+{
+    const QStringList parts = entry.split(QLatin1Char(':'));
+    if (parts.size() < 3) {
+        return false;
+    }
+    if (parts.size() > 3) {
+        return true;
+    }
+    bool isPort = false;
+    parts.at(1).toUShort(&isPort);
+    return parts.at(0).isEmpty() || !isPort;
+}
+
 RemoteEntry parseRemoteEntry(const QString &value)
 {
     const QString entry = value.split(QRegularExpression(QStringLiteral("[,\\s]+")), Qt::SkipEmptyParts).value(0);
@@ -75,8 +91,8 @@ RemoteEntry parseRemoteEntry(const QString &value)
         if (rest.startsWith(QLatin1Char(':'))) {
             rest = rest.mid(1);
         }
-    } else if (entry.count(QLatin1Char(':')) > 2) {
-        result.host = entry; // bare IPv6 address
+    } else if (isBareIpv6(entry)) {
+        result.host = entry;
         return result;
     } else {
         const int colon = entry.indexOf(QLatin1Char(':'));
