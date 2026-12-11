@@ -9,8 +9,8 @@ use std::net::Ipv4Addr;
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
-use zbus::zvariant::{OwnedValue, Value};
 use zbus::{interface, Connection};
+use zbus::{OwnedVariant, Variant};
 
 use crate::config::ConnectionConfig;
 use crate::openvpn::{OpenVpnManager, VpnConfig, VpnEvent, VpnState};
@@ -79,7 +79,7 @@ impl VpnPlugin {
     /// Connect to VPN
     async fn connect(
         &mut self,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<()> {
         info!("Connect called");
         debug!("Connection settings: {:?}", connection);
@@ -183,8 +183,8 @@ impl VpnPlugin {
     /// Connect interactively (same as connect for us)
     async fn connect_interactive(
         &mut self,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
-        _details: HashMap<String, OwnedValue>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
+        _details: HashMap<String, OwnedVariant>,
     ) -> zbus::fdo::Result<()> {
         self.connect(connection).await
     }
@@ -192,7 +192,7 @@ impl VpnPlugin {
     /// Check if secrets are needed
     async fn need_secrets(
         &self,
-        connection: HashMap<String, HashMap<String, OwnedValue>>,
+        connection: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<String> {
         info!("NeedSecrets called");
 
@@ -258,19 +258,25 @@ impl VpnPlugin {
     // than relying on an external helper calling back into these methods.
 
     /// Set generic configuration
-    async fn set_config(&self, _config: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+    async fn set_config(&self, _config: HashMap<String, OwnedVariant>) -> zbus::fdo::Result<()> {
         debug!("SetConfig called");
         Ok(())
     }
 
     /// Set IPv4 configuration
-    async fn set_ip4_config(&self, _config: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+    async fn set_ip4_config(
+        &self,
+        _config: HashMap<String, OwnedVariant>,
+    ) -> zbus::fdo::Result<()> {
         debug!("SetIp4Config called");
         Ok(())
     }
 
     /// Set IPv6 configuration
-    async fn set_ip6_config(&self, _config: HashMap<String, OwnedValue>) -> zbus::fdo::Result<()> {
+    async fn set_ip6_config(
+        &self,
+        _config: HashMap<String, OwnedVariant>,
+    ) -> zbus::fdo::Result<()> {
         debug!("SetIp6Config called");
         Ok(())
     }
@@ -278,7 +284,7 @@ impl VpnPlugin {
     /// Called when new secrets are available
     async fn new_secrets(
         &self,
-        _connection: HashMap<String, HashMap<String, OwnedValue>>,
+        _connection: HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> zbus::fdo::Result<()> {
         debug!("NewSecrets called");
         Ok(())
@@ -432,42 +438,42 @@ fn nm_ip4(addr: Ipv4Addr) -> u32 {
 }
 
 /// Build the generic VPN configuration (the Config signal)
-fn build_config(vpn_config: &VpnConfig) -> HashMap<&'static str, Value<'static>> {
+fn build_config(vpn_config: &VpnConfig) -> HashMap<&'static str, Variant<'static>> {
     let mut config = HashMap::new();
 
     let tundev = vpn_config
         .tun_device
         .clone()
         .unwrap_or_else(|| "tun0".to_string());
-    config.insert("tundev", Value::new(tundev));
+    config.insert("tundev", Variant::new(tundev));
 
     // Public address of the VPN server; NetworkManager keeps it routed outside
     // the tunnel.
     if let Some(gateway) = vpn_config.external_gateway {
-        config.insert("gateway", Value::new(nm_ip4(gateway)));
+        config.insert("gateway", Variant::new(nm_ip4(gateway)));
     }
     if let Some(mtu) = vpn_config.mtu {
-        config.insert("mtu", Value::new(mtu));
+        config.insert("mtu", Variant::new(mtu));
     }
-    config.insert("has-ip4", Value::new(vpn_config.local_ip.is_some()));
+    config.insert("has-ip4", Variant::new(vpn_config.local_ip.is_some()));
 
     config
 }
 
 /// Build the IPv4 configuration (the Ip4Config signal); None without an address
-fn build_ip4_config(vpn_config: &VpnConfig) -> Option<HashMap<&'static str, Value<'static>>> {
+fn build_ip4_config(vpn_config: &VpnConfig) -> Option<HashMap<&'static str, Variant<'static>>> {
     let local_ip = vpn_config.local_ip?;
     let mut config = HashMap::new();
 
-    config.insert("address", Value::new(nm_ip4(local_ip)));
+    config.insert("address", Variant::new(nm_ip4(local_ip)));
     if let Some(prefix) = vpn_config.prefix {
-        config.insert("prefix", Value::new(prefix));
+        config.insert("prefix", Variant::new(prefix));
     }
     if let Some(ptp) = vpn_config.ptp {
-        config.insert("ptp", Value::new(nm_ip4(ptp)));
+        config.insert("ptp", Variant::new(nm_ip4(ptp)));
     }
     if let Some(gateway) = vpn_config.internal_gateway {
-        config.insert("internal-gateway", Value::new(nm_ip4(gateway)));
+        config.insert("internal-gateway", Variant::new(nm_ip4(gateway)));
     }
     if !vpn_config.routes.is_empty() {
         let routes: Vec<Vec<u32>> = vpn_config
@@ -482,14 +488,14 @@ fn build_ip4_config(vpn_config: &VpnConfig) -> Option<HashMap<&'static str, Valu
                 ]
             })
             .collect();
-        config.insert("routes", Value::new(routes));
+        config.insert("routes", Variant::new(routes));
     }
     if !vpn_config.dns_servers.is_empty() {
         let dns: Vec<u32> = vpn_config.dns_servers.iter().copied().map(nm_ip4).collect();
-        config.insert("dns", Value::new(dns));
+        config.insert("dns", Variant::new(dns));
     }
     if !vpn_config.domains.is_empty() {
-        config.insert("domains", Value::new(vpn_config.domains.clone()));
+        config.insert("domains", Variant::new(vpn_config.domains.clone()));
     }
 
     Some(config)
@@ -620,36 +626,36 @@ mod tests {
     fn build_config_uses_networkmanager_keys() {
         let config = build_config(&sample_config());
 
-        assert_eq!(config["tundev"], Value::new("tun0"));
-        assert_eq!(config["gateway"], Value::new(nm_ip4(ip("80.150.73.4"))));
-        assert_eq!(config["mtu"], Value::new(1500u32));
-        assert_eq!(config["has-ip4"], Value::new(true));
+        assert_eq!(config["tundev"], Variant::new("tun0"));
+        assert_eq!(config["gateway"], Variant::new(nm_ip4(ip("80.150.73.4"))));
+        assert_eq!(config["mtu"], Variant::new(1500u32));
+        assert_eq!(config["has-ip4"], Variant::new(true));
     }
 
     #[test]
     fn build_ip4_config_uses_networkmanager_keys() {
         let config = build_ip4_config(&sample_config()).unwrap();
 
-        assert_eq!(config["address"], Value::new(nm_ip4(ip("10.20.93.66"))));
-        assert_eq!(config["prefix"], Value::new(32u32));
-        assert_eq!(config["ptp"], Value::new(nm_ip4(ip("10.20.93.65"))));
+        assert_eq!(config["address"], Variant::new(nm_ip4(ip("10.20.93.66"))));
+        assert_eq!(config["prefix"], Variant::new(32u32));
+        assert_eq!(config["ptp"], Variant::new(nm_ip4(ip("10.20.93.65"))));
         assert_eq!(
             config["internal-gateway"],
-            Value::new(nm_ip4(ip("10.20.93.65")))
+            Variant::new(nm_ip4(ip("10.20.93.65")))
         );
         assert_eq!(
             config["routes"],
-            Value::new(vec![vec![
+            Variant::new(vec![vec![
                 nm_ip4(ip("10.20.10.0")),
                 24u32,
                 nm_ip4(ip("10.20.93.65")),
                 0u32
             ]])
         );
-        assert_eq!(config["dns"], Value::new(vec![nm_ip4(ip("10.20.20.1"))]));
+        assert_eq!(config["dns"], Variant::new(vec![nm_ip4(ip("10.20.20.1"))]));
         assert_eq!(
             config["domains"],
-            Value::new(vec!["example.com".to_string()])
+            Variant::new(vec!["example.com".to_string()])
         );
         assert_eq!(config["routes"].value_signature(), "aau");
     }
@@ -660,6 +666,6 @@ mod tests {
         vpn_config.local_ip = None;
 
         assert!(build_ip4_config(&vpn_config).is_none());
-        assert_eq!(build_config(&vpn_config)["has-ip4"], Value::new(false));
+        assert_eq!(build_config(&vpn_config)["has-ip4"], Variant::new(false));
     }
 }

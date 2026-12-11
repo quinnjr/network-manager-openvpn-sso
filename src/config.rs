@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 /// VPN connection settings extracted from NetworkManager
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -59,7 +59,7 @@ impl ConnectionConfig {
     /// Parse connection settings from NetworkManager D-Bus format
     /// The format is a{sa{sv}} - dict of setting-name -> dict of key -> variant
     pub fn from_nm_settings(
-        settings: &HashMap<String, HashMap<String, OwnedValue>>,
+        settings: &HashMap<String, HashMap<String, OwnedVariant>>,
     ) -> Result<Self> {
         // Extract connection section
         let connection = settings
@@ -231,7 +231,7 @@ impl ConnectionConfig {
     }
 }
 
-fn get_string(dict: &HashMap<String, OwnedValue>, key: &str) -> Result<String> {
+fn get_string(dict: &HashMap<String, OwnedVariant>, key: &str) -> Result<String> {
     dict.get(key)
         .ok_or_else(|| anyhow!("Missing key: {}", key))
         .and_then(|v| {
@@ -249,11 +249,11 @@ fn get_string(dict: &HashMap<String, OwnedValue>, key: &str) -> Result<String> {
 }
 
 fn get_string_dict(
-    dict: &HashMap<String, OwnedValue>,
+    dict: &HashMap<String, OwnedVariant>,
     key: &str,
 ) -> Option<HashMap<String, String>> {
     use tracing::info;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
     dict.get(key).and_then(|v| {
         let mut result = HashMap::new();
@@ -265,15 +265,15 @@ fn get_string_dict(
             v.value_signature()
         );
 
-        // Try to access as Dict<String, String> using Value
-        let value: Value = v.clone().into();
-        info!("Converted to Value variant: {:?}", value);
+        // Try to access as Dict<String, String> using Variant
+        let value: Variant = v.clone().into();
+        info!("Converted to Variant variant: {:?}", value);
 
         // Try as Dict
-        if let Value::Dict(dict_val) = &value {
+        if let Variant::Dict(dict_val) = &value {
             for (k, v_inner) in dict_val.iter() {
-                // k and v_inner are &Value
-                if let (Value::Str(key_str), Value::Str(val_str)) = (k, v_inner) {
+                // k and v_inner are &Variant
+                if let (Variant::Str(key_str), Variant::Str(val_str)) = (k, v_inner) {
                     result.insert(key_str.to_string(), val_str.to_string());
                 }
             }
@@ -312,17 +312,17 @@ mod tests {
     use super::*;
 
     /// Build a `connection` settings section with the given uuid/id.
-    fn connection_section(uuid: &str, id: &str) -> HashMap<String, OwnedValue> {
-        use zbus::zvariant::Str;
+    fn connection_section(uuid: &str, id: &str) -> HashMap<String, OwnedVariant> {
+        use zbus::Str;
 
         let mut connection = HashMap::new();
         connection.insert(
             "uuid".to_string(),
-            OwnedValue::from(Str::from(uuid.to_string())),
+            OwnedVariant::from(Str::from(uuid.to_string())),
         );
         connection.insert(
             "id".to_string(),
-            OwnedValue::from(Str::from(id.to_string())),
+            OwnedVariant::from(Str::from(id.to_string())),
         );
         connection
     }
@@ -330,20 +330,20 @@ mod tests {
     /// Build a `vpn` settings section whose `data` key is a string->string
     /// dict built from `data`, matching the shape NetworkManager sends over
     /// D-Bus (a{sv} with a nested a{ss} for "data").
-    fn vpn_section(data: &[(&str, &str)]) -> HashMap<String, OwnedValue> {
+    fn vpn_section(data: &[(&str, &str)]) -> HashMap<String, OwnedVariant> {
         let data_map: HashMap<String, String> = data
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         let mut vpn = HashMap::new();
-        vpn.insert("data".to_string(), OwnedValue::from(data_map));
+        vpn.insert("data".to_string(), OwnedVariant::from(data_map));
         vpn
     }
 
     fn settings_with(
-        connection: HashMap<String, OwnedValue>,
-        vpn: HashMap<String, OwnedValue>,
-    ) -> HashMap<String, HashMap<String, OwnedValue>> {
+        connection: HashMap<String, OwnedVariant>,
+        vpn: HashMap<String, OwnedVariant>,
+    ) -> HashMap<String, HashMap<String, OwnedVariant>> {
         let mut settings = HashMap::new();
         settings.insert("connection".to_string(), connection);
         settings.insert("vpn".to_string(), vpn);

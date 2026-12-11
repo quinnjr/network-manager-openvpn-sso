@@ -1,6 +1,6 @@
 # Maintainer: Joseph R. Quinn <quinn.josephr@protonmail.com>
 pkgname=networkmanager-openvpn-sso
-pkgver=0.3.1
+pkgver=0.4.0
 pkgrel=1
 pkgdesc="NetworkManager VPN plugin for OpenVPN with SSO/OAuth authentication"
 arch=('x86_64')
@@ -11,8 +11,8 @@ makedepends=('cargo' 'rust' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt'
 optdepends=('plasma-nm: KDE Plasma network manager integration')
 provides=('networkmanager-openvpn-sso')
 conflicts=('networkmanager-openvpn-sso-git')
-# !lto: makepkg's -flto CFLAGS produce GCC bitcode objects for ring's C code
-# that rust's lld cannot link (undefined ring_core_* symbols)
+# !lto: makepkg's -flto CFLAGS produce GCC bitcode objects for aws-lc's C code
+# that rust's lld cannot link (undefined C symbols at link time)
 options=('!lto')
 source=()
 sha256sums=()
