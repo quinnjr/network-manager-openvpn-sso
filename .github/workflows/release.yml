@@ -256,7 +256,9 @@ jobs:
           echo "" >> CHANGELOG.md
           echo "### Arch Linux" >> CHANGELOG.md
           echo '```bash' >> CHANGELOG.md
-          echo "sudo pacman -U networkmanager-openvpn-sso-*.pkg.tar.zst" >> CHANGELOG.md
+          echo "sudo pacman -U networkmanager-openvpn-sso-[0-9]*.pkg.tar.zst" >> CHANGELOG.md
+          echo "# KDE Plasma network applet support:" >> CHANGELOG.md
+          echo "sudo pacman -U networkmanager-openvpn-sso-plasma-*.pkg.tar.zst" >> CHANGELOG.md
           echo '```' >> CHANGELOG.md
           echo "" >> CHANGELOG.md
           echo "### Other Linux Distributions" >> CHANGELOG.md
