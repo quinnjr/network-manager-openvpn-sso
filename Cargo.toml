@@ -1,12 +1,12 @@
 [package]
 name = "nm-openvpn-sso"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 authors = ["Joseph R. Quinn <quinn.josephr@protonmail.com>"]
 license = "MIT"
 description = "NetworkManager VPN plugin for OpenVPN with SSO/OAuth authentication"
 repository = "https://github.com/quinnjr/network-manager-openvpn-sso"
-homepage = "https://github.com/quinnjr/network-manager-openvpn-sso"
+homepage = "https://quinnjr.github.io/network-manager-openvpn-sso/"
 keywords = ["networkmanager", "openvpn", "sso", "oauth", "vpn"]
 categories = ["network-programming", "authentication"]
 
