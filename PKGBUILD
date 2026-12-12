@@ -7,7 +7,7 @@ pkgdesc="NetworkManager VPN plugin for OpenVPN with SSO/OAuth authentication"
 arch=('x86_64')
 url="https://github.com/quinnjr/network-manager-openvpn-sso"
 license=('MIT')
-makedepends=('cargo' 'cmake' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n' 'kcoreaddons' 'plasma-nm')
+makedepends=('cargo' 'cmake' 'openvpn' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n' 'kcoreaddons' 'plasma-nm')
 # !lto: makepkg's -flto CFLAGS produce GCC bitcode objects for aws-lc's C code
 # that rust's lld cannot link (undefined C symbols at link time)
 # !debug: the binary is stripped by the release profile already
