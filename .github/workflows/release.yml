@@ -59,8 +59,8 @@ jobs:
         run: |
           mkdir -p release
           cp target/${{ matrix.target }}/release/${{ matrix.artifact_name }} release/
-          cp data/nm-openvpn-sso-service.name release/
-          cp data/org.freedesktop.NetworkManager.openvpn-sso.conf release/
+          # install.sh reads the data files from data/ next to it
+          cp -r data release/
           cp install.sh release/
           cp uninstall.sh release/
           cp LICENSE release/
@@ -212,6 +212,9 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Full history and tags, so the changelog finds the previous tag
+          fetch-depth: 0
 
       - name: Download all artifacts
         uses: actions/download-artifact@v8
@@ -253,7 +256,9 @@ jobs:
           echo "" >> CHANGELOG.md
           echo "### Arch Linux" >> CHANGELOG.md
           echo '```bash' >> CHANGELOG.md
-          echo "sudo pacman -U networkmanager-openvpn-sso-*.pkg.tar.zst" >> CHANGELOG.md
+          echo "sudo pacman -U networkmanager-openvpn-sso-[0-9]*.pkg.tar.zst" >> CHANGELOG.md
+          echo "# KDE Plasma network applet support:" >> CHANGELOG.md
+          echo "sudo pacman -U networkmanager-openvpn-sso-plasma-*.pkg.tar.zst" >> CHANGELOG.md
           echo '```' >> CHANGELOG.md
           echo "" >> CHANGELOG.md
           echo "### Other Linux Distributions" >> CHANGELOG.md

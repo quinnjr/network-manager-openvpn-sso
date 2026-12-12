@@ -11,6 +11,7 @@ updates:
       - "dependencies"
       - "rust"
     open-pull-requests-limit: 10
+    target-branch: "develop"
 
   # GitHub Actions
   - package-ecosystem: "github-actions"
@@ -23,3 +24,4 @@ updates:
       - "dependencies"
       - "github-actions"
     open-pull-requests-limit: 5
+    target-branch: "develop"

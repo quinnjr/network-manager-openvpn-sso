@@ -12,7 +12,7 @@
         "Icon": "",
         "License": "MIT",
         "Name": "OpenVPN SSO",
-        "Version": "0.2.0",
+        "Version": "@PROJECT_VERSION@",
         "Website": "https://github.com/quinnjr/network-manager-openvpn-sso"
     },
     "X-NetworkManager-Services": "org.freedesktop.NetworkManager.openvpn-sso"
