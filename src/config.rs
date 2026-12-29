@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use zbus::{OwnedVariant, Variant};
 
 /// VPN connection settings extracted from NetworkManager
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     /// Unique connection identifier (used for keyring storage)
     pub uuid: String,
