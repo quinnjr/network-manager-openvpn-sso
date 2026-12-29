@@ -45,6 +45,10 @@ const LOCAL_OAUTH_CALLBACK_PORT: u16 = 19823;
 /// 3. Google authenticates user, redirects to localhost:LOCAL_OAUTH_CALLBACK_PORT/oauth/callback
 /// 4. We receive code + state, POST them to VPN server's /auth/complete
 /// 5. VPN server exchanges code, verifies user, sends PUSH_REPLY through VPN tunnel
+///
+/// An error means that this login can no longer succeed. That does not include
+/// a callback that never comes: servers that complete the login themselves don't
+/// send one, so the caller has to wait for the server either way.
 pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<()> {
     info!("Starting SSO authentication flow");
     info!("  Auth URL: {}", auth_url);
@@ -55,12 +59,7 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     let callback_tx = Arc::new(tokio::sync::Mutex::new(Some(callback_tx)));
 
     // Start localhost callback server
-    let listener = TcpListener::bind(format!("127.0.0.1:{}", LOCAL_OAUTH_CALLBACK_PORT))
-        .await
-        .context(format!(
-            "Failed to bind localhost:{}",
-            LOCAL_OAUTH_CALLBACK_PORT
-        ))?;
+    let listener = bind_callback_port(LOCAL_OAUTH_CALLBACK_PORT).await?;
     info!(
         "OAuth callback server listening on localhost:{}",
         LOCAL_OAUTH_CALLBACK_PORT
@@ -105,12 +104,12 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     info!("SSO Login URL: {}", auth_url);
 
     // Wait for the callback with timeout (120 seconds to match AUTH_PENDING timeout)
-    let result = tokio::time::timeout(std::time::Duration::from_secs(120), callback_rx)
-        .await
-        .map_err(|_| anyhow!("SSO authentication timed out after 120s"))?
-        .map_err(|_| anyhow!("SSO callback channel dropped"))??;
-
-    let (code, state) = result;
+    let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(120), callback_rx).await
+    else {
+        info!("No login callback after 120s, leaving the outcome to the server");
+        return Ok(());
+    };
+    let (code, state) = result.map_err(|_| anyhow!("SSO callback channel dropped"))??;
     info!("Received OAuth callback with state: {}", state);
 
     // POST the auth code to the VPN server
@@ -118,7 +117,7 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     info!("Forwarding auth code to VPN server: {}", complete_url);
 
     let http_client = reqwest::Client::new();
-    let response = http_client
+    let response = match http_client
         .post(&complete_url)
         .json(&serde_json::json!({
             "code": code,
@@ -127,7 +126,15 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await
-        .context("Failed to send auth code to VPN server")?;
+    {
+        Ok(response) => response,
+        // The server may have received the code and complete the login.
+        Err(e) if e.is_timeout() && !e.is_connect() => {
+            warn!("No answer from the VPN server to the auth code: {}", e);
+            return Ok(());
+        }
+        Err(e) => return Err(e).context("Failed to send auth code to VPN server"),
+    };
 
     if response.status().is_success() {
         info!("VPN server accepted OAuth authentication");
@@ -140,6 +147,26 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     }
 
     Ok(())
+}
+
+/// Listen on the localhost callback port. A login that was just stopped may
+/// take a moment to release it.
+async fn bind_callback_port(port: u16) -> Result<TcpListener> {
+    let mut attempts = 5;
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse && attempts > 1 => {
+                attempts -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
+            result => {
+                return result.context(format!(
+                    "Cannot receive the login on localhost port {}",
+                    port
+                ))
+            }
+        }
+    }
 }
 
 /// Shared state for the SSO callback handler
@@ -172,6 +199,11 @@ async fn handle_sso_callback(
         params.error
     );
 
+    // Not a login result, so keep waiting for one.
+    if params.code.is_none() && params.error.is_none() {
+        return Html(error_page("No authorization code received"));
+    }
+
     let tx = {
         let mut guard = state.result_tx.lock().await;
         guard.take()
@@ -185,16 +217,7 @@ async fn handle_sso_callback(
         return Html(error_page(&desc));
     }
 
-    let code = match params.code {
-        Some(c) => c,
-        None => {
-            if let Some(tx) = tx {
-                let _ = tx.send(Err(anyhow!("No authorization code in callback")));
-            }
-            return Html(error_page("No authorization code received"));
-        }
-    };
-
+    let code = params.code.unwrap_or_default();
     let oauth_state = params.state.unwrap_or_default();
 
     // Send the code + state to the main task
@@ -368,26 +391,7 @@ fn try_open_browser(url: &str) -> bool {
         warn!("Could not find graphical user session");
     }
 
-    try_fallback_browser(url)
-}
-
-/// Try fallback browser methods (unlikely to work from root)
-fn try_fallback_browser(url: &str) -> bool {
-    // These are unlikely to work from a root service, but try anyway
-    if open::that(url).is_ok() {
-        info!("Browser opened via open::that() (fallback)");
-        return true;
-    }
-
-    if std::process::Command::new("xdg-open")
-        .arg(url)
-        .spawn()
-        .is_ok()
-    {
-        info!("Browser opened via xdg-open (fallback)");
-        return true;
-    }
-
+    // Don't start a browser as root instead; the caller shows the URL.
     false
 }
 
@@ -768,5 +772,43 @@ mod tests {
         TcpListener::bind(addr)
             .await
             .expect("port should be free again after the guard was dropped");
+    }
+
+    #[tokio::test]
+    async fn bind_callback_port_waits_for_a_stopped_login_to_release_it() {
+        let listener = bind_callback_port(0).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            drop(listener);
+        });
+
+        let listener = bind_callback_port(port).await.expect("released in time");
+        let error = bind_callback_port(port).await.unwrap_err().to_string();
+        assert!(error.contains(&port.to_string()), "{error}");
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn callback_without_a_result_keeps_the_login_waiting() {
+        let (tx, mut rx) = oneshot::channel();
+        let state = Arc::new(SsoCallbackState {
+            result_tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
+        });
+        let params = |code: Option<&str>| SsoCallbackParams {
+            code: code.map(str::to_string),
+            state: Some("s".to_string()),
+            error: None,
+            error_description: None,
+        };
+
+        handle_sso_callback(State(state.clone()), Query(params(None))).await;
+        assert!(rx.try_recv().is_err());
+
+        handle_sso_callback(State(state), Query(params(Some("c")))).await;
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap(),
+            ("c".to_string(), "s".to_string())
+        );
     }
 }
