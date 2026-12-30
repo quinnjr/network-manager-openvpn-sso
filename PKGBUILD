@@ -1,7 +1,7 @@
 # Maintainer: Joseph R. Quinn <quinn.josephr@protonmail.com>
 pkgbase=networkmanager-openvpn-sso
 pkgname=('networkmanager-openvpn-sso' 'networkmanager-openvpn-sso-plasma')
-pkgver=0.5.1
+pkgver=0.5.2
 pkgrel=1
 pkgdesc="NetworkManager VPN plugin for OpenVPN with SSO/OAuth authentication"
 arch=('x86_64')
