@@ -187,6 +187,8 @@ Check the NetworkManager logs for details:
 journalctl -u NetworkManager -f
 ```
 
+If the log says that the plugin cannot receive the login on localhost port 19823, another program uses that port. Servers that complete the login themselves, such as openvpn-auth-oauth2, still work. Others need the port free.
+
 ### VPN connects but no network access
 
 Verify that the VPN routes are correctly applied:

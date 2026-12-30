@@ -45,7 +45,6 @@ url = "2"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
-notify-rust = "4"
 
 [profile.release]
 lto = true

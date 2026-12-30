@@ -10,7 +10,6 @@ use axum::{
     routing::get,
     Router,
 };
-use notify_rust::Notification;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -47,8 +46,9 @@ const LOCAL_OAUTH_CALLBACK_PORT: u16 = 19823;
 /// 5. VPN server exchanges code, verifies user, sends PUSH_REPLY through VPN tunnel
 ///
 /// An error means that this login can no longer succeed. That does not include
-/// a callback that never comes: servers that complete the login themselves don't
-/// send one, so the caller has to wait for the server either way.
+/// a callback that never comes, or can't be received because the port is in use:
+/// servers that complete the login themselves don't send one, and nothing tells
+/// them apart, so the caller has to wait for the server either way.
 pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<()> {
     info!("Starting SSO authentication flow");
     info!("  Auth URL: {}", auth_url);
@@ -59,27 +59,32 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     let callback_tx = Arc::new(tokio::sync::Mutex::new(Some(callback_tx)));
 
     // Start localhost callback server
-    let listener = bind_callback_port(LOCAL_OAUTH_CALLBACK_PORT).await?;
-    info!(
-        "OAuth callback server listening on localhost:{}",
-        LOCAL_OAUTH_CALLBACK_PORT
-    );
-
-    let server_base_owned = server_base_url.to_string();
-    let callback_state = SsoCallbackState {
-        result_tx: callback_tx,
+    let server = match bind_callback_port(LOCAL_OAUTH_CALLBACK_PORT).await {
+        Ok(listener) => {
+            info!(
+                "OAuth callback server listening on localhost:{}",
+                LOCAL_OAUTH_CALLBACK_PORT
+            );
+            let app = Router::new()
+                .route("/oauth/callback", get(handle_sso_callback))
+                .with_state(Arc::new(SsoCallbackState {
+                    result_tx: callback_tx,
+                }));
+            Some(AbortOnDrop(tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .map_err(|e| error!("OAuth callback server error: {}", e))
+                    .ok();
+            })))
+        }
+        Err(e) => {
+            warn!(
+                "{:#}. The login only works if the VPN server completes it itself",
+                e
+            );
+            None
+        }
     };
-
-    let app = Router::new()
-        .route("/oauth/callback", get(handle_sso_callback))
-        .with_state(Arc::new(callback_state));
-
-    let _server = AbortOnDrop(tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .map_err(|e| error!("OAuth callback server error: {}", e))
-            .ok();
-    }));
 
     // Open browser
     let url_owned = auth_url.to_string();
@@ -103,6 +108,11 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
 
     info!("SSO Login URL: {}", auth_url);
 
+    // Kept until the callback was handled
+    let Some(_server) = server else {
+        return Ok(());
+    };
+
     // Wait for the callback with timeout (120 seconds to match AUTH_PENDING timeout)
     let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(120), callback_rx).await
     else {
@@ -113,7 +123,7 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     info!("Received OAuth callback with state: {}", state);
 
     // POST the auth code to the VPN server
-    let complete_url = format!("{}/auth/complete", server_base_owned);
+    let complete_url = format!("{}/auth/complete", server_base_url);
     info!("Forwarding auth code to VPN server: {}", complete_url);
 
     let http_client = reqwest::Client::new();
@@ -661,24 +671,69 @@ fn get_uid_for_user(username: &str) -> Option<u32> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
-/// Show a desktop notification (non-blocking wrapper)
+/// Show a desktop notification to the logged-in user, in the background.
 fn show_notification(summary: &str, body: &str) {
     let summary = summary.to_string();
     let body = body.to_string();
 
-    // Spawn in background thread to avoid blocking
     std::thread::spawn(move || {
-        if let Err(e) = Notification::new()
-            .summary(&summary)
-            .body(&body)
-            .appname("OpenVPN SSO")
-            .timeout(5000)
-            .show()
-        {
-            // Can't use warn! here as it might not be set up for this thread
-            eprintln!("Failed to show notification: {}", e);
+        let Some((user, uid, user_env)) = get_cached_graphical_session() else {
+            debug!("No user session to show a notification in");
+            return;
+        };
+        match notification_command(&user, uid, &user_env, &summary, &body).output() {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => warn!(
+                "Failed to show notification: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ),
+            Err(e) => warn!("Failed to show notification: {}", e),
         }
     });
+}
+
+/// The command that sends a notification from the user's session.
+///
+/// The service runs as root, which has no session bus, and the user's bus only
+/// accepts the user. busctl is part of systemd, like the tools that open the
+/// browser.
+fn notification_command(
+    user: &str,
+    uid: u32,
+    user_env: &[(String, String)],
+    summary: &str,
+    body: &str,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("runuser");
+    cmd.args(["-u", user, "--", "busctl", "--user", "--quiet"]);
+    cmd.args([
+        // The texts below may start with a dash
+        "--",
+        "call",
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        // app name, replaces id, icon, summary, body, actions, hints, timeout
+        "susssasa{sv}i",
+        "OpenVPN SSO",
+        "0",
+        "",
+        summary,
+        body,
+        "0",
+        "0",
+        "5000",
+    ]);
+    cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{}", uid));
+    // Unset means XDG_RUNTIME_DIR/bus; never use the service's own
+    cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    for (key, value) in user_env {
+        if key == "DBUS_SESSION_BUS_ADDRESS" {
+            cmd.env(key, value);
+        }
+    }
+    cmd
 }
 
 /// Escape text for inclusion in HTML. The error text comes from the
@@ -809,6 +864,36 @@ mod tests {
         assert_eq!(
             rx.try_recv().unwrap().unwrap(),
             ("c".to_string(), "s".to_string())
+        );
+    }
+
+    #[test]
+    fn notifications_are_sent_from_the_users_session() {
+        let user_env = [
+            ("DISPLAY".to_string(), ":0".to_string()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                "unix:path=/tmp/bus".to_string(),
+            ),
+        ];
+        let command = notification_command("alice", 1000, &user_env, "Summary", "-body");
+
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args[..5], ["-u", "alice", "--", "busctl", "--user"]);
+        // The texts are arguments of the message, never options of busctl
+        let options_end = args.iter().rposition(|a| *a == "--").unwrap();
+        assert_eq!(args[options_end + 1], "call");
+        assert!(args[options_end..].ends_with(&["Summary", "-body", "0", "0", "5000"]));
+        let env: Vec<_> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str())))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("DBUS_SESSION_BUS_ADDRESS", Some("unix:path=/tmp/bus")),
+                ("XDG_RUNTIME_DIR", Some("/run/user/1000")),
+            ]
         );
     }
 }
