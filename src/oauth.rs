@@ -10,7 +10,6 @@ use axum::{
     routing::get,
     Router,
 };
-use notify_rust::Notification;
 use serde::Deserialize;
 use std::sync::Arc;
 use tokio::net::TcpListener;
@@ -47,9 +46,34 @@ const LOCAL_OAUTH_CALLBACK_PORT: u16 = 19823;
 /// 5. VPN server exchanges code, verifies user, sends PUSH_REPLY through VPN tunnel
 ///
 /// An error means that this login can no longer succeed. That does not include
-/// a callback that never comes: servers that complete the login themselves don't
-/// send one, so the caller has to wait for the server either way.
+/// a callback that never comes, or can't be received because the port is in use:
+/// servers that complete the login themselves don't send one, and nothing tells
+/// them apart, so the caller has to wait for the server either way.
 pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<()> {
+    // Looked up for each login, because another user may have logged in since
+    let session = tokio::task::spawn_blocking(find_graphical_session)
+        .await
+        .unwrap_or(None);
+    let browser_session = session.clone();
+
+    run_login(
+        auth_url,
+        server_base_url,
+        LOCAL_OAUTH_CALLBACK_PORT,
+        move |url| try_open_browser(url, browser_session.as_ref()),
+        |summary, body| show_notification(session.as_ref(), summary, body),
+    )
+    .await
+}
+
+/// The login itself. `open_browser` returns whether a browser was started.
+async fn run_login(
+    auth_url: &str,
+    server_base_url: &str,
+    callback_port: u16,
+    open_browser: impl FnOnce(&str) -> bool + Send + 'static,
+    notify: impl Fn(&str, &str),
+) -> Result<()> {
     info!("Starting SSO authentication flow");
     info!("  Auth URL: {}", auth_url);
     info!("  Server base: {}", server_base_url);
@@ -59,49 +83,66 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     let callback_tx = Arc::new(tokio::sync::Mutex::new(Some(callback_tx)));
 
     // Start localhost callback server
-    let listener = bind_callback_port(LOCAL_OAUTH_CALLBACK_PORT).await?;
-    info!(
-        "OAuth callback server listening on localhost:{}",
-        LOCAL_OAUTH_CALLBACK_PORT
-    );
-
-    let server_base_owned = server_base_url.to_string();
-    let callback_state = SsoCallbackState {
-        result_tx: callback_tx,
+    let server = match bind_callback_port(callback_port).await {
+        Ok(listener) => {
+            info!(
+                "OAuth callback server listening on localhost:{}",
+                callback_port
+            );
+            let app = Router::new()
+                .route("/oauth/callback", get(handle_sso_callback))
+                .with_state(Arc::new(SsoCallbackState {
+                    result_tx: callback_tx,
+                }));
+            Some(AbortOnDrop(tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .await
+                    .map_err(|e| error!("OAuth callback server error: {}", e))
+                    .ok();
+            })))
+        }
+        Err(e) => {
+            warn!(
+                "{:#}. The login only works if the VPN server completes it itself",
+                e
+            );
+            None
+        }
     };
-
-    let app = Router::new()
-        .route("/oauth/callback", get(handle_sso_callback))
-        .with_state(Arc::new(callback_state));
-
-    let _server = AbortOnDrop(tokio::spawn(async move {
-        axum::serve(listener, app)
-            .await
-            .map_err(|e| error!("OAuth callback server error: {}", e))
-            .ok();
-    }));
 
     // Open browser
     let url_owned = auth_url.to_string();
-    let browser_opened = tokio::task::spawn_blocking(move || try_open_browser(&url_owned))
+    let browser_opened = tokio::task::spawn_blocking(move || open_browser(&url_owned))
         .await
         .unwrap_or(false);
 
+    let port_warning = match server {
+        Some(_) => String::new(),
+        None => format!(
+            "\nIf the VPN does not connect after that, close the program that uses port {} and try again.",
+            callback_port
+        ),
+    };
     if browser_opened {
         info!("Browser opened for SSO authentication");
-        show_notification(
+        notify(
             "VPN Authentication",
-            "Please complete login in your browser...",
+            &format!("Please complete login in your browser...{}", port_warning),
         );
     } else {
         warn!("Could not open browser automatically");
-        show_notification(
+        notify(
             "VPN SSO Login Required",
-            &format!("Please open: {}", auth_url),
+            &format!("Please open: {}{}", auth_url, port_warning),
         );
     }
 
     info!("SSO Login URL: {}", auth_url);
+
+    // Kept until the callback was handled
+    let Some(_server) = server else {
+        return Ok(());
+    };
 
     // Wait for the callback with timeout (120 seconds to match AUTH_PENDING timeout)
     let Ok(result) = tokio::time::timeout(std::time::Duration::from_secs(120), callback_rx).await
@@ -113,7 +154,7 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
     info!("Received OAuth callback with state: {}", state);
 
     // POST the auth code to the VPN server
-    let complete_url = format!("{}/auth/complete", server_base_owned);
+    let complete_url = format!("{}/auth/complete", server_base_url);
     info!("Forwarding auth code to VPN server: {}", complete_url);
 
     let http_client = reqwest::Client::new();
@@ -138,7 +179,7 @@ pub async fn authenticate_sso(auth_url: &str, server_base_url: &str) -> Result<(
 
     if response.status().is_success() {
         info!("VPN server accepted OAuth authentication");
-        show_notification("VPN Authentication", "Login successful! VPN connecting...");
+        notify("VPN Authentication", "Login successful! VPN connecting...");
     } else {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
@@ -190,11 +231,12 @@ async fn handle_sso_callback(
 ) -> impl IntoResponse {
     debug!(
         "Received OAuth callback on localhost: code={}, state={}, error={:?}",
-        params
-            .code
-            .as_deref()
-            .map(|c| &c[..c.len().min(10)])
-            .unwrap_or("none"),
+        // Never the code itself: it is a credential
+        if params.code.is_some() {
+            "received"
+        } else {
+            "none"
+        },
         params.state.as_deref().unwrap_or("none"),
         params.error
     );
@@ -240,17 +282,13 @@ h1{color:#4ecca3;margin-bottom:10px}p{color:#aaa}.spinner{width:40px;height:40px
 
 /// Try to open a browser, using multiple methods
 /// Returns true if browser was successfully launched
-fn try_open_browser(url: &str) -> bool {
+fn try_open_browser(url: &str, session: Option<&GraphicalSession>) -> bool {
     // When running as root (NetworkManager service), we need to launch
     // the browser as the actual logged-in user with their display environment
 
     info!("Attempting to open browser for URL: {}", url);
 
-    // Find the active graphical user (and their environment). This discovery is
-    // expensive (shells out to loginctl/ps and reads up to 100 /proc/<pid>/environ
-    // files), but the active graphical session rarely changes within the service's
-    // lifetime, so cache the resolved result for the lifetime of the process.
-    if let Some((user, uid, user_env)) = get_cached_graphical_session() {
+    if let Some((user, uid, user_env)) = session {
         info!("Found graphical user: {}", user);
 
         // Method 1 (preferred): Use systemd-run --user to run in the user's session scope.
@@ -302,7 +340,7 @@ fn try_open_browser(url: &str) -> bool {
         // Method 2: Try xdg-open with user's environment via runuser
         {
             let mut cmd = std::process::Command::new("runuser");
-            cmd.args(["-u", &user, "--"]);
+            cmd.args(["-u", user, "--"]);
 
             // Ensure PATH includes standard locations
             cmd.env(
@@ -310,7 +348,7 @@ fn try_open_browser(url: &str) -> bool {
                 "/usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin",
             );
 
-            for (key, value) in &user_env {
+            for (key, value) in user_env {
                 cmd.env(key, value);
             }
             cmd.env("XDG_RUNTIME_DIR", &xdg_runtime);
@@ -357,7 +395,7 @@ fn try_open_browser(url: &str) -> bool {
             "brave",
         ] {
             let mut cmd = std::process::Command::new("runuser");
-            cmd.args(["-u", &user, "--"]);
+            cmd.args(["-u", user, "--"]);
 
             // Ensure PATH includes standard locations
             cmd.env(
@@ -366,7 +404,7 @@ fn try_open_browser(url: &str) -> bool {
             );
 
             // Set essential environment variables
-            for (key, value) in &user_env {
+            for (key, value) in user_env {
                 cmd.env(key, value);
             }
             cmd.env("XDG_RUNTIME_DIR", &xdg_runtime);
@@ -398,44 +436,22 @@ fn try_open_browser(url: &str) -> bool {
 /// A discovered graphical session: (username, uid, environment variables).
 type GraphicalSession = (String, u32, Vec<(String, String)>);
 
-/// Cache of the discovered graphical session (user, uid, environment variables).
+/// Find the active graphical user, their UID, and their graphical environment.
 ///
-/// Discovery shells out to `loginctl` and scans `/proc/<pid>/environ` for up to
-/// 100 processes, which is expensive to repeat on every browser-open attempt.
-/// The active graphical session rarely changes within the service's lifetime,
-/// so we resolve it once and reuse the result. Only successful discoveries are
-/// cached - if discovery fails, we retry on the next call, since a session may
-/// appear later (e.g. the user hasn't logged in yet).
-static GRAPHICAL_SESSION: std::sync::OnceLock<GraphicalSession> = std::sync::OnceLock::new();
-
-/// Get the active graphical user, their UID, and their graphical environment,
-/// using a cached result if one was already discovered.
-fn get_cached_graphical_session() -> Option<GraphicalSession> {
-    if let Some(cached) = GRAPHICAL_SESSION.get() {
-        return Some(cached.clone());
-    }
-
+/// This shells out to `loginctl` and `ps` and reads up to 100
+/// `/proc/<pid>/environ` files, so it's done once per login.
+fn find_graphical_session() -> Option<GraphicalSession> {
     let user = find_graphical_user()?;
-
-    let uid = match get_uid_for_user(&user) {
-        Some(u) => u,
-        None => {
-            warn!("Could not get UID for user {}", user);
-            return None;
-        }
+    let Some(uid) = get_uid_for_user(&user) else {
+        warn!("Could not get UID for user {}", user);
+        return None;
     };
-
     let user_env = get_user_graphical_env(&user, uid);
-
-    let discovered = (user, uid, user_env);
-    // Best-effort: if another thread raced us and set it first, just use theirs.
-    let _ = GRAPHICAL_SESSION.set(discovered.clone());
-    Some(discovered)
+    Some((user, uid, user_env))
 }
 
 /// Find the username of an active graphical session
 fn find_graphical_user() -> Option<String> {
-    // Use loginctl to find active sessions
     let output = std::process::Command::new("loginctl")
         .args(["list-sessions", "--no-legend"])
         .output()
@@ -444,65 +460,64 @@ fn find_graphical_user() -> Option<String> {
     let sessions = String::from_utf8_lossy(&output.stdout);
     info!("loginctl sessions: {}", sessions.trim());
 
+    let mut candidates = Vec::new();
     for line in sessions.lines() {
         let parts: Vec<&str> = line.split_whitespace().collect();
         if parts.len() < 3 {
             continue;
         }
+        let (session_id, user) = (parts[0], parts[2]);
 
-        let session_id = parts[0];
-        let user = parts[2];
-
-        // Skip root sessions
-        if user == "root" {
-            continue;
+        let mut show = std::process::Command::new("loginctl");
+        show.args(["show-session", session_id]);
+        for property in ["Class", "Type", "State", "Active"] {
+            show.args(["-p", property]);
         }
+        // The session may have ended in the meantime
+        let Ok(output) = show.output() else {
+            continue;
+        };
 
-        // Check session type and state
-        let show_output = std::process::Command::new("loginctl")
-            .args([
-                "show-session",
-                session_id,
-                "-p",
-                "Type",
-                "-p",
-                "State",
-                "-p",
-                "Active",
-            ])
-            .output()
-            .ok()?;
-
-        let session_info = String::from_utf8_lossy(&show_output.stdout);
+        let session_info = String::from_utf8_lossy(&output.stdout).into_owned();
         info!(
             "Session {} for {}: {}",
             session_id,
             user,
             session_info.replace('\n', " ")
         );
-
-        // Check if graphical and active
-        let is_graphical =
-            session_info.contains("Type=x11") || session_info.contains("Type=wayland");
-        let is_active =
-            session_info.contains("Active=yes") || session_info.contains("State=active");
-
-        if is_graphical && is_active {
-            info!("Found active graphical session for user: {}", user);
-            return Some(user.to_string());
-        }
+        candidates.push((user.to_string(), session_info));
     }
 
-    // Fallback: try to find any non-root user with an active session
-    for line in sessions.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 3 && parts[2] != "root" {
-            warn!("Using fallback non-graphical user: {}", parts[2]);
-            return Some(parts[2].to_string());
-        }
+    choose_user(&candidates)
+}
+
+/// Choose whose session to use, from the user and the `loginctl show-session`
+/// properties of each session.
+fn choose_user(sessions: &[(String, String)]) -> Option<String> {
+    let is = |info: &str, property: &str| info.lines().any(|line| line == property);
+    // Not the login screen or a service manager, which can belong to e.g. gdm
+    let is_user_session = |info: &str| {
+        info.lines()
+            .find_map(|line| line.strip_prefix("Class="))
+            .is_none_or(|class| class.starts_with("user"))
+    };
+    let mut users = sessions
+        .iter()
+        .filter(|(user, info)| user != "root" && is_user_session(info));
+
+    let graphical = users.clone().find(|(_, info)| {
+        (is(info, "Type=x11") || is(info, "Type=wayland"))
+            && (is(info, "Active=yes") || is(info, "State=active"))
+    });
+    if let Some((user, _)) = graphical {
+        info!("Found active graphical session for user: {}", user);
+        return Some(user.clone());
     }
 
-    None
+    // Fallback: any non-root user with a session
+    let (user, _) = users.next()?;
+    warn!("Using fallback non-graphical user: {}", user);
+    Some(user.clone())
 }
 
 /// Get graphical environment variables from a user's processes
@@ -661,24 +676,66 @@ fn get_uid_for_user(username: &str) -> Option<u32> {
     String::from_utf8_lossy(&output.stdout).trim().parse().ok()
 }
 
-/// Show a desktop notification (non-blocking wrapper)
-fn show_notification(summary: &str, body: &str) {
-    let summary = summary.to_string();
-    let body = body.to_string();
+/// Show a desktop notification to the logged-in user, in the background.
+fn show_notification(session: Option<&GraphicalSession>, summary: &str, body: &str) {
+    let Some((user, uid, user_env)) = session else {
+        debug!("No user session to show a notification in");
+        return;
+    };
+    let mut command = notification_command(user, *uid, user_env, summary, body);
 
-    // Spawn in background thread to avoid blocking
-    std::thread::spawn(move || {
-        if let Err(e) = Notification::new()
-            .summary(&summary)
-            .body(&body)
-            .appname("OpenVPN SSO")
-            .timeout(5000)
-            .show()
-        {
-            // Can't use warn! here as it might not be set up for this thread
-            eprintln!("Failed to show notification: {}", e);
-        }
+    std::thread::spawn(move || match command.output() {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => warn!(
+            "Failed to show notification: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(e) => warn!("Failed to show notification: {}", e),
     });
+}
+
+/// The command that sends a notification from the user's session.
+///
+/// The service runs as root, which has no session bus, and the user's bus only
+/// accepts the user. busctl is part of systemd, like the tools that open the
+/// browser.
+fn notification_command(
+    user: &str,
+    uid: u32,
+    user_env: &[(String, String)],
+    summary: &str,
+    body: &str,
+) -> std::process::Command {
+    let mut cmd = std::process::Command::new("runuser");
+    cmd.args(["-u", user, "--", "busctl", "--user", "--quiet"]);
+    cmd.args([
+        // The texts below may start with a dash
+        "--",
+        "call",
+        "org.freedesktop.Notifications",
+        "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications",
+        "Notify",
+        // app name, replaces id, icon, summary, body, actions, hints, timeout
+        "susssasa{sv}i",
+        "OpenVPN SSO",
+        "0",
+        "",
+        summary,
+        body,
+        "0",
+        "0",
+        "5000",
+    ]);
+    cmd.env("XDG_RUNTIME_DIR", format!("/run/user/{}", uid));
+    // Unset means XDG_RUNTIME_DIR/bus; never use the service's own
+    cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
+    for (key, value) in user_env {
+        if key == "DBUS_SESSION_BUS_ADDRESS" {
+            cmd.env(key, value);
+        }
+    }
+    cmd
 }
 
 /// Escape text for inclusion in HTML. The error text comes from the
@@ -810,5 +867,108 @@ mod tests {
             rx.try_recv().unwrap().unwrap(),
             ("c".to_string(), "s".to_string())
         );
+    }
+
+    #[test]
+    fn notifications_are_sent_from_the_users_session() {
+        let user_env = [
+            ("DISPLAY".to_string(), ":0".to_string()),
+            (
+                "DBUS_SESSION_BUS_ADDRESS".to_string(),
+                "unix:path=/tmp/bus".to_string(),
+            ),
+        ];
+        let command = notification_command("alice", 1000, &user_env, "Summary", "-body");
+
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert_eq!(args[..5], ["-u", "alice", "--", "busctl", "--user"]);
+        // The texts are arguments of the message, never options of busctl
+        let options_end = args.iter().rposition(|a| *a == "--").unwrap();
+        assert_eq!(args[options_end + 1], "call");
+        assert!(args[options_end..].ends_with(&["Summary", "-body", "0", "0", "5000"]));
+        let env: Vec<_> = command
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str())))
+            .collect();
+        assert_eq!(
+            env,
+            [
+                ("DBUS_SESSION_BUS_ADDRESS", Some("unix:path=/tmp/bus")),
+                ("XDG_RUNTIME_DIR", Some("/run/user/1000")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn busy_callback_port_still_opens_the_browser() {
+        let other_program = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = other_program.local_addr().unwrap().port();
+        let (opened_tx, opened_rx) = std::sync::mpsc::channel();
+        let notified = std::sync::Mutex::new(Vec::new());
+
+        run_login(
+            "https://vpn.example.com/login",
+            "https://vpn.example.com",
+            port,
+            move |url| opened_tx.send(url.to_string()).is_ok(),
+            |_, body| notified.lock().unwrap().push(body.to_string()),
+        )
+        .await
+        .expect("the server may complete the login itself");
+
+        assert_eq!(opened_rx.recv().unwrap(), "https://vpn.example.com/login");
+        let notified = notified.into_inner().unwrap();
+        assert_eq!(notified.len(), 1);
+        assert!(notified[0].contains(&format!("port {}", port)));
+    }
+
+    #[tokio::test]
+    async fn callback_with_non_ascii_code_is_passed_on() {
+        // The log line is only built when debug logging is on
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_test_writer()
+                .finish(),
+        );
+        let (tx, rx) = oneshot::channel();
+        let state = Arc::new(SsoCallbackState {
+            result_tx: Arc::new(tokio::sync::Mutex::new(Some(tx))),
+        });
+        let code = "aaaaaaaaa\u{e9}";
+        let params = SsoCallbackParams {
+            code: Some(code.to_string()),
+            state: Some("state".to_string()),
+            error: None,
+            error_description: None,
+        };
+
+        handle_sso_callback(State(state), Query(params)).await;
+
+        assert_eq!(
+            rx.await.unwrap().unwrap(),
+            (code.to_string(), "state".to_string())
+        );
+    }
+
+    #[test]
+    fn login_screen_and_inactive_users_are_not_chosen() {
+        let session = |user: &str, class: &str, kind: &str, state: &str| {
+            (
+                user.to_string(),
+                format!("Type={}\nClass={}\nState={}\n", kind, class, state),
+            )
+        };
+        let greeter = session("gdm", "greeter", "wayland", "active");
+        let manager = session("gdm", "manager", "unspecified", "active");
+        let away = session("alice", "user", "wayland", "online");
+        let active = session("bob", "user", "wayland", "active");
+
+        assert_eq!(choose_user(&[greeter.clone(), manager.clone()]), None);
+        assert_eq!(
+            choose_user(&[greeter.clone(), manager, away.clone(), active]).as_deref(),
+            Some("bob")
+        );
+        assert_eq!(choose_user(&[greeter, away]).as_deref(), Some("alice"));
     }
 }
