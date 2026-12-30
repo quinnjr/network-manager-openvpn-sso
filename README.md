@@ -155,6 +155,18 @@ sudo ./uninstall.sh
 
 A connection either points at an OpenVPN config file (`vpn.data` key `config`, as created by the Plasma import; OpenVPN runs from that file's folder, so relative `ca`/`cert`/`key` paths work), or carries the individual settings that `nmcli connection import` writes. From those the plugin uses `remote`, `port`, `proto-tcp`, `dev`, `dev-type`, `tap-dev`, `ca`, `cert`, `key`, `ta`, `ta-dir`, `tls-crypt`, `tls-crypt-v2`, `tls-cipher`, `tls-version-min`, `tls-version-max`, `cipher`, `data-ciphers`, `data-ciphers-fallback`, `auth`, `remote-cert-tls`, `ns-cert-type`, `verify-x509-name`, `crl-verify-file`, `crl-verify-dir`, `extra-certs`, `comp-lzo`, `compress`, `allow-compression`, `tunnel-mtu`, `fragment-size`, `mssfix`, `reneg-seconds`, `ping`, `ping-exit`, `ping-restart`, `connect-timeout`, `float`, `remote-random` and `username`. Other settings are ignored; for those, point the connection at the `.ovpn` file instead.
 
+### Which traffic uses the VPN
+
+NetworkManager sends all traffic through the VPN unless the connection says otherwise, for IPv4 and IPv6 separately. OpenVPN doesn't tell the plugin whether the server pushed `redirect-gateway`, so the connection's own settings decide, as with NetworkManager's OpenVPN plugin. To use the VPN only for the routes the server pushes:
+
+```bash
+nmcli connection modify "your-vpn-name" ipv4.never-default yes ipv6.never-default yes
+```
+
+IPv6 traffic can only use the VPN if the server assigns an IPv6 address. If it doesn't, IPv6 keeps using your normal connection; the plugin notes that in the log.
+
+### Sessions
+
 The plugin doesn't store session tokens. Each connection starts with a browser login, and the session then lasts as long as the server allows: OpenVPN renews it on renegotiation with the token the server issued (`auth-gen-token`). When the server rejects that token, the plugin ends the connection and NetworkManager reports it as failed; connect again to log in.
 
 ## Troubleshooting
@@ -181,6 +193,7 @@ Verify that the VPN routes are correctly applied:
 
 ```bash
 ip route | grep tun
+ip -6 route | grep tun
 ```
 
 ### KDE Plasma shows "missing support" message

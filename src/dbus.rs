@@ -5,7 +5,7 @@
 
 use anyhow::{anyhow, Result};
 use std::collections::HashMap;
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use tokio::sync::{mpsc, oneshot, RwLock};
 use tracing::{debug, error, info, warn};
@@ -147,7 +147,7 @@ impl VpnPlugin {
                     info!("OpenVPN management session ended");
                 }
                 Some(Err(e)) => {
-                    error!("VPN connection failed: {}", e);
+                    error!("VPN connection failed: {:#}", e);
                     // OpenVPN may still be running, e.g. waiting for a hold
                     // release after the server rejected the session.
                     if let Err(e) = manager.disconnect().await {
@@ -245,8 +245,8 @@ impl VpnPlugin {
     // new_secrets, set_failure) are required by the
     // org.freedesktop.NetworkManager.VPN.Plugin D-Bus interface, but are
     // intentionally no-ops here: this plugin parses OpenVPN's own output
-    // and emits Config/Ip4Config/Failure as outbound signals itself (see
-    // emit_config/emit_ip4_config/emit_failure below in this file), rather
+    // and emits Config/Ip4Config/Ip6Config/Failure as outbound signals itself (see
+    // emit_config/emit_ip_config/emit_failure below in this file), rather
     // than relying on an external helper calling back into these methods.
 
     /// Set generic configuration
@@ -295,7 +295,7 @@ impl VpnPlugin {
         state.state as u32
     }
 
-    // Note: Signals (StateChanged, Config, Ip4Config, Failure) are emitted
+    // Note: Signals (StateChanged, Config, Ip4Config, Ip6Config, Failure) are emitted
     // directly via connection.emit_signal() in process_vpn_events()
 }
 
@@ -354,8 +354,10 @@ async fn process_vpn_events(
             VpnEvent::Connected(vpn_config) => {
                 info!("VPN connected: {:?}", vpn_config);
 
-                let Some(ip4_config) = build_ip4_config(&vpn_config) else {
-                    error!("OpenVPN reported no IPv4 address for the tunnel");
+                let ip4_config = build_ip4_config(&vpn_config);
+                let ip6_config = build_ip6_config(&vpn_config);
+                if ip4_config.is_none() && ip6_config.is_none() {
+                    error!("OpenVPN reported no IP address for the tunnel");
                     let stop_tx = {
                         let mut state_guard = state.write().await;
                         state_guard.state = NMVpnServiceState::Stopped;
@@ -374,7 +376,11 @@ async fn process_vpn_events(
                         let _ = stop_tx.send(());
                     }
                     continue;
-                };
+                }
+                if ip6_config.is_none() {
+                    // Worth knowing for a VPN that is meant to carry all traffic
+                    info!("The server assigned no IPv6 address: IPv6 traffic does not use the VPN");
+                }
 
                 // Update state to Started/Connected
                 {
@@ -387,9 +393,13 @@ async fn process_vpn_events(
                     warn!("Failed to emit Config signal: {}", e);
                 }
 
-                // Then emit Ip4Config signal with IP configuration
-                if let Err(e) = emit_ip4_config(&connection, ip4_config).await {
-                    warn!("Failed to emit Ip4Config signal: {}", e);
+                // Then the IP configuration. NetworkManager waits for each one
+                // that Config announced (has-ip4, has-ip6).
+                for (signal, config) in [("Ip4Config", ip4_config), ("Ip6Config", ip6_config)] {
+                    let Some(config) = config else { continue };
+                    if let Err(e) = emit_ip_config(&connection, signal, config).await {
+                        warn!("{}", e);
+                    }
                 }
 
                 // Finally report the plugin as started. StateChanged carries the
@@ -446,6 +456,11 @@ fn nm_ip4(addr: Ipv4Addr) -> u32 {
     u32::from_ne_bytes(addr.octets())
 }
 
+/// NetworkManager expects IPv6 addresses as byte arrays (`ay`) in network order.
+fn nm_ip6(addr: Ipv6Addr) -> Vec<u8> {
+    addr.octets().to_vec()
+}
+
 /// Build the generic VPN configuration (the Config signal)
 fn build_config(vpn_config: &VpnConfig) -> HashMap<&'static str, Variant<'static>> {
     let mut config = HashMap::new();
@@ -459,12 +474,17 @@ fn build_config(vpn_config: &VpnConfig) -> HashMap<&'static str, Variant<'static
     // Public address of the VPN server; NetworkManager keeps it routed outside
     // the tunnel.
     if let Some(gateway) = vpn_config.external_gateway {
-        config.insert("gateway", Variant::new(nm_ip4(gateway)));
+        let gateway = match gateway {
+            IpAddr::V4(gateway) => Variant::new(nm_ip4(gateway)),
+            IpAddr::V6(gateway) => Variant::new(nm_ip6(gateway)),
+        };
+        config.insert("gateway", gateway);
     }
     if let Some(mtu) = vpn_config.mtu {
         config.insert("mtu", Variant::new(mtu));
     }
     config.insert("has-ip4", Variant::new(vpn_config.local_ip.is_some()));
+    config.insert("has-ip6", Variant::new(vpn_config.ip6.is_some()));
 
     config
 }
@@ -510,6 +530,43 @@ fn build_ip4_config(vpn_config: &VpnConfig) -> Option<HashMap<&'static str, Vari
     Some(config)
 }
 
+/// Build the IPv6 configuration (the Ip6Config signal); None without an address
+fn build_ip6_config(vpn_config: &VpnConfig) -> Option<HashMap<&'static str, Variant<'static>>> {
+    let ip6 = vpn_config.ip6.as_ref()?;
+    let mut config = HashMap::new();
+
+    config.insert("address", Variant::new(nm_ip6(ip6.address)));
+    config.insert("prefix", Variant::new(ip6.prefix));
+    if let Some(gateway) = ip6.internal_gateway {
+        config.insert("internal-gateway", Variant::new(nm_ip6(gateway)));
+    }
+    if !ip6.routes.is_empty() {
+        let routes: Vec<(Vec<u8>, u32, Vec<u8>, u32)> = ip6
+            .routes
+            .iter()
+            .map(|r| {
+                (
+                    nm_ip6(r.network),
+                    r.prefix,
+                    nm_ip6(r.gateway.unwrap_or(Ipv6Addr::UNSPECIFIED)),
+                    r.metric,
+                )
+            })
+            .collect();
+        config.insert("routes", Variant::new(routes));
+    }
+    if !ip6.dns_servers.is_empty() {
+        let dns: Vec<Vec<u8>> = ip6.dns_servers.iter().copied().map(nm_ip6).collect();
+        config.insert("dns", Variant::new(dns));
+    }
+    // Search domains apply to both IPv4 and IPv6
+    if !vpn_config.domains.is_empty() {
+        config.insert("domains", Variant::new(vpn_config.domains.clone()));
+    }
+
+    Some(config)
+}
+
 /// Emit Config signal with tunnel device info
 async fn emit_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<()> {
     let config = build_config(vpn_config);
@@ -526,22 +583,23 @@ async fn emit_config(connection: &Connection, vpn_config: &VpnConfig) -> Result<
         .map_err(|e| anyhow!("Failed to emit Config signal: {}", e))
 }
 
-/// Emit Ip4Config signal
-async fn emit_ip4_config(
+/// Emit an IP configuration signal ("Ip4Config" or "Ip6Config")
+async fn emit_ip_config(
     connection: &Connection,
+    signal: &'static str,
     config: HashMap<&'static str, Variant<'static>>,
 ) -> Result<()> {
-    info!("Emitting Ip4Config signal: {:?}", config);
+    info!("Emitting {} signal: {:?}", signal, config);
     connection
         .emit_signal(
             None::<&str>,
             OBJECT_PATH,
             "org.freedesktop.NetworkManager.VPN.Plugin",
-            "Ip4Config",
+            signal,
             &(config,),
         )
         .await
-        .map_err(|e| anyhow!("Failed to emit Ip4Config signal: {}", e))
+        .map_err(|e| anyhow!("Failed to emit {} signal: {}", signal, e))
 }
 
 /// Emit Failure signal
@@ -596,16 +654,20 @@ pub async fn run_service() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::openvpn::Route;
+    use crate::openvpn::{Ip6Config, Route, Route6};
 
     fn ip(s: &str) -> Ipv4Addr {
+        s.parse().unwrap()
+    }
+
+    fn ip6(s: &str) -> Ipv6Addr {
         s.parse().unwrap()
     }
 
     fn sample_config() -> VpnConfig {
         VpnConfig {
             tun_device: Some("tun0".to_string()),
-            external_gateway: Some(ip("80.150.73.4")),
+            external_gateway: Some(ip("80.150.73.4").into()),
             local_ip: Some(ip("10.20.93.66")),
             ptp: Some(ip("10.20.93.65")),
             prefix: Some(32),
@@ -619,6 +681,30 @@ mod tests {
                 gateway: Some(ip("10.20.93.65")),
                 metric: 0,
             }],
+            ip6: None,
+        }
+    }
+
+    fn sample_ip6_config() -> Ip6Config {
+        Ip6Config {
+            address: ip6("fd00:8::1000"),
+            prefix: 64,
+            internal_gateway: Some(ip6("fd00:8::1")),
+            dns_servers: vec![ip6("fd00:8::53")],
+            routes: vec![
+                Route6 {
+                    network: ip6("fd00:99::"),
+                    prefix: 48,
+                    gateway: Some(ip6("fd00:8::1")),
+                    metric: 50,
+                },
+                Route6 {
+                    network: ip6("fd00:98::"),
+                    prefix: 48,
+                    gateway: None,
+                    metric: 0,
+                },
+            ],
         }
     }
 
@@ -638,6 +724,63 @@ mod tests {
         assert_eq!(config["gateway"], Variant::new(nm_ip4(ip("80.150.73.4"))));
         assert_eq!(config["mtu"], Variant::new(1500u32));
         assert_eq!(config["has-ip4"], Variant::new(true));
+        assert_eq!(config["has-ip6"], Variant::new(false));
+    }
+
+    #[test]
+    fn build_config_announces_ipv6() {
+        let mut vpn_config = sample_config();
+        vpn_config.external_gateway = Some(ip6("2001:db8::1").into());
+        vpn_config.ip6 = Some(sample_ip6_config());
+        let config = build_config(&vpn_config);
+
+        assert_eq!(config["has-ip6"], Variant::new(true));
+        assert_eq!(config["gateway"], Variant::new(nm_ip6(ip6("2001:db8::1"))));
+        assert_eq!(config["gateway"].value_signature(), "ay");
+    }
+
+    #[test]
+    fn build_ip6_config_uses_networkmanager_keys() {
+        let mut vpn_config = sample_config();
+        vpn_config.ip6 = Some(sample_ip6_config());
+        let config = build_ip6_config(&vpn_config).unwrap();
+
+        assert_eq!(config["address"], Variant::new(nm_ip6(ip6("fd00:8::1000"))));
+        assert_eq!(config["prefix"], Variant::new(64u32));
+        assert_eq!(
+            config["internal-gateway"],
+            Variant::new(nm_ip6(ip6("fd00:8::1")))
+        );
+        assert_eq!(
+            config["routes"],
+            Variant::new(vec![
+                (
+                    nm_ip6(ip6("fd00:99::")),
+                    48u32,
+                    nm_ip6(ip6("fd00:8::1")),
+                    50u32
+                ),
+                (nm_ip6(ip6("fd00:98::")), 48u32, vec![0u8; 16], 0u32),
+            ])
+        );
+        assert_eq!(config["dns"], Variant::new(vec![nm_ip6(ip6("fd00:8::53"))]));
+        assert_eq!(
+            config["domains"],
+            Variant::new(vec!["example.com".to_string()])
+        );
+        for (key, signature) in [
+            ("address", "ay"),
+            ("internal-gateway", "ay"),
+            ("routes", "a(ayuayu)"),
+            ("dns", "aay"),
+        ] {
+            assert_eq!(config[key].value_signature(), signature, "{key}");
+        }
+    }
+
+    #[test]
+    fn build_ip6_config_without_address_is_none() {
+        assert!(build_ip6_config(&sample_config()).is_none());
     }
 
     #[test]
