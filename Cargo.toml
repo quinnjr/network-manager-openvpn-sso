@@ -68,10 +68,14 @@ section = "net"
 priority = "optional"
 assets = [
     ["target/release/nm-openvpn-sso-service", "/usr/lib/nm-openvpn-sso-service", "755"],
+    ["data/nm-openvpn-sso-auth-dialog.sh", "/usr/lib/nm-openvpn-sso-auth-dialog", "755"],
     ["data/nm-openvpn-sso-service.name", "/usr/lib/NetworkManager/VPN/nm-openvpn-sso-service.name", "644"],
     ["data/org.freedesktop.NetworkManager.openvpn-sso.conf", "/usr/share/dbus-1/system.d/nm-openvpn-sso-service.conf", "644"],
     ["data/vpn-sso-connect.sh", "/usr/bin/vpn-sso-connect", "755"],
     ["data/vpn-sso-connect.desktop", "/usr/share/applications/vpn-sso-connect.desktop", "644"],
+    ["gnome-nm-plugin/build/libnm-vpn-plugin-openvpn-sso.so", "/usr/lib/NetworkManager/libnm-vpn-plugin-openvpn-sso.so", "755"],
+    ["gnome-nm-plugin/build/libnm-vpn-plugin-openvpn-sso-editor.so", "/usr/lib/NetworkManager/libnm-vpn-plugin-openvpn-sso-editor.so", "755"],
+    ["gnome-nm-plugin/build/libnm-gtk4-vpn-plugin-openvpn-sso-editor.so", "/usr/lib/NetworkManager/libnm-gtk4-vpn-plugin-openvpn-sso-editor.so", "755"],
     ["LICENSE", "/usr/share/doc/networkmanager-openvpn-sso/LICENSE", "644"],
 ]
 
@@ -81,10 +85,14 @@ name = "networkmanager-openvpn-sso"
 license = "MIT"
 assets = [
     { source = "target/release/nm-openvpn-sso-service", dest = "/usr/lib/nm-openvpn-sso-service", mode = "755" },
+    { source = "data/nm-openvpn-sso-auth-dialog.sh", dest = "/usr/lib/nm-openvpn-sso-auth-dialog", mode = "755" },
     { source = "data/nm-openvpn-sso-service.name", dest = "/usr/lib/NetworkManager/VPN/nm-openvpn-sso-service.name", mode = "644" },
     { source = "data/org.freedesktop.NetworkManager.openvpn-sso.conf", dest = "/usr/share/dbus-1/system.d/nm-openvpn-sso-service.conf", mode = "644" },
     { source = "data/vpn-sso-connect.sh", dest = "/usr/bin/vpn-sso-connect", mode = "755" },
     { source = "data/vpn-sso-connect.desktop", dest = "/usr/share/applications/vpn-sso-connect.desktop", mode = "644" },
+    { source = "gnome-nm-plugin/build/libnm-vpn-plugin-openvpn-sso.so", dest = "/usr/lib/NetworkManager/libnm-vpn-plugin-openvpn-sso.so", mode = "755" },
+    { source = "gnome-nm-plugin/build/libnm-vpn-plugin-openvpn-sso-editor.so", dest = "/usr/lib/NetworkManager/libnm-vpn-plugin-openvpn-sso-editor.so", mode = "755" },
+    { source = "gnome-nm-plugin/build/libnm-gtk4-vpn-plugin-openvpn-sso-editor.so", dest = "/usr/lib/NetworkManager/libnm-gtk4-vpn-plugin-openvpn-sso-editor.so", mode = "755" },
     { source = "LICENSE", dest = "/usr/share/licenses/networkmanager-openvpn-sso/LICENSE", mode = "644", doc = true },
 ]
 

@@ -5,9 +5,10 @@
 # Install script for nm-openvpn-sso NetworkManager plugin.
 #
 # Works from a release tarball (prebuilt binary next to this script) and from
-# a source checkout after "cargo build --release" (and, for KDE Plasma, the
-# plasma-nm plugin build). It never builds anything itself: building as root
-# would need root's Rust toolchain and leave root-owned build directories.
+# a source checkout after "cargo build --release" (and, for GNOME and KDE
+# Plasma, the editor plugin builds). It never builds anything itself: building
+# as root would need root's Rust toolchain and leave root-owned build
+# directories.
 
 set -euo pipefail
 
@@ -47,6 +48,8 @@ else
     DBUS_SYSTEM_CONF="$SYSCONFDIR/dbus-1/system.d"
 fi
 SERVICE_BINARY="$LIBDIR/nm-openvpn-sso-service"
+AUTH_DIALOG="$LIBDIR/nm-openvpn-sso-auth-dialog"
+GNOME_PLUGIN_DIR="$LIBDIR/NetworkManager"
 DESKTOP_DIR="$PREFIX/share/applications"
 BIN_DIR="$PREFIX/bin"
 
@@ -67,10 +70,33 @@ install -Dm755 "$BINARY" "$SERVICE_BINARY"
 # Older versions cached session tokens here; nothing uses them anymore
 rm -rf /var/lib/nm-openvpn-sso
 
-# Install NetworkManager plugin file, pointing at the installed binary
+# Install the VPN auth dialog (GNOME Shell runs it, see the .name file)
+info "Installing $AUTH_DIALOG..."
+install -Dm755 data/nm-openvpn-sso-auth-dialog.sh "$AUTH_DIALOG"
+
+# Install the GNOME connection editor if it was built
+GNOME_BUILD_DIR="gnome-nm-plugin/build"
+GNOME_LIBS=(libnm-vpn-plugin-openvpn-sso.so
+    libnm-vpn-plugin-openvpn-sso-editor.so
+    libnm-gtk4-vpn-plugin-openvpn-sso-editor.so)
+GNOME_INSTALLED=true
+for lib in "${GNOME_LIBS[@]}"; do
+    [[ -f "$GNOME_BUILD_DIR/$lib" ]] || GNOME_INSTALLED=false
+done
+if [[ "$GNOME_INSTALLED" == "true" ]]; then
+    info "Installing GNOME connection editor to $GNOME_PLUGIN_DIR..."
+    for lib in "${GNOME_LIBS[@]}"; do
+        install -Dm755 "$GNOME_BUILD_DIR/$lib" "$GNOME_PLUGIN_DIR/$lib"
+    done
+fi
+
+# Install NetworkManager plugin file, pointing at the installed files
 info "Installing NetworkManager plugin configuration to $NM_VPN_DIR..."
 mkdir -p "$NM_VPN_DIR"
-sed "s|^program=.*|program=$SERVICE_BINARY|" data/nm-openvpn-sso-service.name \
+sed -e "s|^program=.*|program=$SERVICE_BINARY|" \
+    -e "s|^plugin=.*|plugin=$GNOME_PLUGIN_DIR/${GNOME_LIBS[0]}|" \
+    -e "s|^auth-dialog=.*|auth-dialog=$AUTH_DIALOG|" \
+    data/nm-openvpn-sso-service.name \
     >"$NM_VPN_DIR/nm-openvpn-sso-service.name"
 chmod 644 "$NM_VPN_DIR/nm-openvpn-sso-service.name"
 
@@ -132,6 +158,12 @@ echo "To connect:"
 echo "  nmcli connection up \"connection-name\""
 echo ""
 echo "Or use the 'VPN SSO Connect' app from your application menu."
+if [[ "$GNOME_INSTALLED" != "true" && -d gnome-nm-plugin ]]; then
+    echo ""
+    echo "Note: GNOME Settings and nm-connection-editor can't edit these connections yet."
+    echo "To add the GNOME connection editor, build it as your user and re-run this script:"
+    echo "  make -C gnome-nm-plugin"
+fi
 if [[ "$PLASMA_INSTALLED" != "true" && -d plasma-nm-plugin ]]; then
     echo ""
     echo "Note: KDE Plasma users may see 'missing support' in the network applet."

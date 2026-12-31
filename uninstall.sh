@@ -43,6 +43,10 @@ done
 
 info "Removing files..."
 rm -f "$LIBDIR/nm-openvpn-sso-service"
+rm -f "$LIBDIR/nm-openvpn-sso-auth-dialog"
+rm -f "$LIBDIR/NetworkManager/libnm-vpn-plugin-openvpn-sso.so"
+rm -f "$LIBDIR/NetworkManager/libnm-vpn-plugin-openvpn-sso-editor.so"
+rm -f "$LIBDIR/NetworkManager/libnm-gtk4-vpn-plugin-openvpn-sso-editor.so"
 rm -f "$NM_VPN_DIR/nm-openvpn-sso-service.name"
 rm -f "$DBUS_SYSTEM_CONF/org.freedesktop.NetworkManager.openvpn-sso.conf"
 rm -f "$PREFIX/bin/vpn-sso-connect"

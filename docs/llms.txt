@@ -16,6 +16,7 @@ NetworkManager OpenVPN SSO enables browser-based SSO authentication for OpenVPN 
 - Desktop notifications for connection status
 - Full NetworkManager integration (nmcli, KDE Plasma network applet)
 - Native KDE Plasma plasma-nm UI plugin
+- Connection editor for GNOME Settings and nm-connection-editor
 - Packages for Arch Linux, Debian/Ubuntu, Fedora/RHEL, and generic Linux tarballs
 
 ## Installation
