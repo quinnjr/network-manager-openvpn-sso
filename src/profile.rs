@@ -43,6 +43,7 @@ const ALLOWED: &[&str] = &[
     "client",
     "comp-lzo",
     "comp-noadapt",
+    "compat-mode",
     "compress",
     "connect-retry",
     "connect-retry-max",
@@ -56,12 +57,14 @@ const ALLOWED: &[&str] = &[
     "disable-dco",
     "disable-occ",
     "dns",
+    "ecdh-curve",
     "explicit-exit-notify",
     "extra-certs",
     "fast-io",
     "float",
     "fragment",
     "hand-window",
+    "http-proxy-retry",
     "ifconfig",
     "ifconfig-ipv6",
     "ifconfig-nowarn",
@@ -75,6 +78,7 @@ const ALLOWED: &[&str] = &[
     "local",
     "lport",
     "mark",
+    "max-routes",
     "mssfix",
     "mtu-disc",
     "mtu-test",
@@ -132,6 +136,7 @@ const ALLOWED: &[&str] = &[
     "shaper",
     "sndbuf",
     "socket-flags",
+    "socks-proxy-retry",
     "static-challenge",
     "tcp-nodelay",
     "tls-auth",
@@ -148,6 +153,7 @@ const ALLOWED: &[&str] = &[
     "tls-version-min",
     "topology",
     "tran-window",
+    "tun-ipv6",
     "tun-mtu",
     "tun-mtu-extra",
     "tun-mtu-max",
@@ -430,6 +436,15 @@ mod tests {
             "client\ndev \"tun\"\nremote \"vpn.example.com\" \"1194\"\nca \"my ca.crt\"\n\
              setenv \"CLIENT_CERT\" \"0\"\n<connection>\nremote \"b.example.com\"\n</connection>\n\
              <ca>\n-----BEGIN CERTIFICATE-----\nMII+/=\n</ca>\n"
+        );
+    }
+
+    #[test]
+    fn restrict_keeps_options_of_older_profiles() {
+        // OpenVPN 2.6 still accepts these, some without any effect
+        assert_eq!(
+            restrict("tun-ipv6\nmax-routes 200\nhttp-proxy-retry\ncompat-mode 2.4.0\n").unwrap(),
+            "tun-ipv6\nmax-routes \"200\"\nhttp-proxy-retry\ncompat-mode \"2.4.0\"\n"
         );
     }
 
