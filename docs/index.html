@@ -444,7 +444,7 @@
                         <i class="fa-solid fa-chevron-down group-open:rotate-180 transition-transform"></i>
                     </summary>
                     <div class="px-6 pb-6 text-gray-400">
-                        The VPN itself works on any desktop, through NetworkManager. On <strong>KDE Plasma</strong>, a native <code>plasma-nm</code> UI plugin lets you create, import, and connect VPN profiles right from Plasma's network settings and system tray applet (on Arch Linux it is the <code>networkmanager-openvpn-sso-plasma</code> package; from source, build it with CMake before running <code>install.sh</code>). <strong>GNOME</strong> has no editor plugin for this VPN type, so GNOME Settings and <code>nm-connection-editor</code> can't create or edit these connections: create them with <code>nmcli</code> and connect with <code>nmcli</code> or the bundled <code>vpn-sso-connect</code> helper.
+                        The VPN itself works on any desktop, through NetworkManager. On <strong>KDE Plasma</strong>, a native <code>plasma-nm</code> UI plugin lets you create, import, and connect VPN profiles right from Plasma's network settings and system tray applet (on Arch Linux it is the <code>networkmanager-openvpn-sso-plasma</code> package; from source, build it with CMake before running <code>install.sh</code>). On <strong>GNOME</strong>, a connection editor lets you create and edit VPN profiles in GNOME Settings and <code>nm-connection-editor</code> (included in the packages; from source, build it with <code>make -C gnome-nm-plugin</code> before running <code>install.sh</code>).
                     </div>
                 </details>
                 

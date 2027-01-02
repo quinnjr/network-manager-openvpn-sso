@@ -7,7 +7,7 @@ pkgdesc="NetworkManager VPN plugin for OpenVPN with SSO/OAuth authentication"
 arch=('x86_64')
 url="https://github.com/quinnjr/network-manager-openvpn-sso"
 license=('MIT')
-makedepends=('cargo' 'cmake' 'openvpn' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n' 'kcoreaddons' 'plasma-nm')
+makedepends=('cargo' 'cmake' 'openvpn' 'libnm' 'gtk3' 'gtk4' 'extra-cmake-modules' 'qt6-base' 'networkmanager-qt' 'kio' 'ki18n' 'kcoreaddons' 'plasma-nm')
 # !lto: makepkg's -flto CFLAGS produce GCC bitcode objects for aws-lc's C code
 # that rust's lld cannot link (undefined C symbols at link time)
 # !debug: the binary is stripped by the release profile already
@@ -19,6 +19,10 @@ build() {
     cd "$startdir"
     cargo build --release --locked
 
+    # The GNOME connection editor (GTK 4 for GNOME Settings, GTK 3 for
+    # nm-connection-editor), also built outside the source tree
+    make -C gnome-nm-plugin BUILDDIR="$srcdir/gnome-build"
+
     # The plasma-nm plugin; built outside the source tree so that a build
     # directory left over from a manual build is never packaged
     cmake -B "$srcdir/plasma-build" -S plasma-nm-plugin -DCMAKE_BUILD_TYPE=None
@@ -26,9 +30,11 @@ build() {
 }
 
 package_networkmanager-openvpn-sso() {
-    depends=('networkmanager' 'openvpn' 'dbus' 'bash' 'libgcc' 'glibc')
+    depends=('networkmanager' 'libnm' 'glib2' 'openvpn' 'dbus' 'bash' 'libgcc' 'glibc')
     optdepends=('networkmanager-openvpn: import .ovpn files with nmcli'
-                'networkmanager-openvpn-sso-plasma: KDE Plasma network applet integration')
+                'networkmanager-openvpn-sso-plasma: KDE Plasma network applet integration'
+                'gtk4: connection editor in GNOME Settings'
+                'gtk3: connection editor in nm-connection-editor')
     conflicts=('networkmanager-openvpn-sso-git')
 
     cd "$startdir"
@@ -36,6 +42,13 @@ package_networkmanager-openvpn-sso() {
     # Install binary (same location pattern as nm-openvpn-service)
     install -Dm755 "target/release/nm-openvpn-sso-service" \
         "$pkgdir/usr/lib/nm-openvpn-sso-service"
+
+    # Install the VPN auth dialog and the GNOME connection editor (both
+    # referenced by the .name file)
+    install -Dm755 "data/nm-openvpn-sso-auth-dialog.sh" \
+        "$pkgdir/usr/lib/nm-openvpn-sso-auth-dialog"
+    make -C gnome-nm-plugin install BUILDDIR="$srcdir/gnome-build" \
+        DESTDIR="$pkgdir" PLUGINDIR=/usr/lib/NetworkManager
 
     # Install NetworkManager VPN plugin name file
     install -Dm644 "data/nm-openvpn-sso-service.name" \

@@ -80,7 +80,11 @@ Your default browser will open for SSO authentication. After successful login, t
 
 #### GNOME and other desktops
 
-There is no GNOME (GTK) editor plugin for this VPN type, so GNOME Settings and `nm-connection-editor` can't create or edit these connections. Create them with `nmcli` as above, and connect with `nmcli connection up` or the `vpn-sso-connect` helper (also in the application menu as "VPN SSO Connect").
+This project includes a **connection editor** for GNOME Settings and `nm-connection-editor`. It shows the username, the configuration file and optional gateway, port and protocol overrides. Saving keeps the connection's other settings, such as ones set with `nmcli`. It doesn't import `.ovpn` files; add a VPN of type "OpenVPN SSO" and choose the file, or import it with `nmcli` as above.
+
+The Arch, Debian and Fedora packages include the editor. The release tarball doesn't; from source, see [Building from Source](#building-from-source). Log out and back in after installing, because GNOME Shell reads the list of VPN plugins only at startup.
+
+You can connect from the system menu, with `nmcli connection up` or with the `vpn-sso-connect` helper (also in the application menu as "VPN SSO Connect").
 
 #### KDE Plasma
 
@@ -113,14 +117,21 @@ On Arch Linux it is the separate package `networkmanager-openvpn-sso-plasma`; fr
 # Arch Linux
 sudo pacman -S rust cargo dbus openssl pkgconf
 
+# For the GNOME connection editor (optional)
+sudo pacman -S make libnm gtk3 gtk4
+
 # For KDE Plasma integration (optional)
 sudo pacman -S extra-cmake-modules qt6-base networkmanager-qt kio ki18n kcoreaddons plasma-nm
 
 # Debian/Ubuntu
 sudo apt-get install rustc cargo libdbus-1-dev libssl-dev pkg-config
+# For the GNOME connection editor (optional)
+sudo apt-get install make libnm-dev libgtk-3-dev libgtk-4-dev
 
 # Fedora
 sudo dnf install rust cargo dbus-devel openssl-devel pkg-config
+# For the GNOME connection editor (optional)
+sudo dnf install make NetworkManager-libnm-devel gtk3-devel gtk4-devel
 ```
 
 ### Build
@@ -129,6 +140,9 @@ sudo dnf install rust cargo dbus-devel openssl-devel pkg-config
 git clone https://github.com/quinnjr/network-manager-openvpn-sso.git
 cd network-manager-openvpn-sso
 cargo build --release
+
+# GNOME connection editor (optional, needs the GNOME packages above)
+make -C gnome-nm-plugin
 
 # KDE Plasma network applet support (optional, needs the KDE packages above)
 cmake -B plasma-nm-plugin/build -S plasma-nm-plugin
