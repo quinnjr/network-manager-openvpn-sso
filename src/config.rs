@@ -10,6 +10,8 @@ use std::path::PathBuf;
 use tracing::{debug, warn};
 use zbus::{OwnedVariant, Variant};
 
+use crate::profile::Profile;
+
 /// VPN connection settings extracted from NetworkManager
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ConnectionConfig {
@@ -156,6 +158,16 @@ fn verify_x509_name_args(value: &str) -> Vec<String> {
     }
 }
 
+/// Refuse a value that OpenVPN would take for an option of its own instead of
+/// a parameter: any user can create connections, and options such as --plugin
+/// run code as root.
+fn check_parameter(value: &str) -> Result<()> {
+    if value.starts_with("--") {
+        return Err(anyhow!("Invalid value in the VPN settings: {}", value));
+    }
+    Ok(())
+}
+
 impl ConnectionConfig {
     /// Parse connection settings from NetworkManager D-Bus format
     /// The format is a{sa{sv}} - dict of setting-name -> dict of key -> variant
@@ -177,6 +189,26 @@ impl ConnectionConfig {
 
         // Get VPN data (nested dict)
         let vpn_data = get_string_dict(vpn, "data").unwrap_or_default();
+
+        // Values become OpenVPN parameters, either whole or in these parts.
+        for value in vpn_data.values() {
+            check_parameter(value)?;
+        }
+        for remote in vpn_data
+            .get("remote")
+            .map(|r| parse_remotes(r))
+            .iter()
+            .flatten()
+        {
+            for part in [Some(remote.host), remote.port, remote.proto] {
+                check_parameter(part.unwrap_or_default())?;
+            }
+        }
+        if let Some(name) = vpn_data.get("verify-x509-name") {
+            for part in &verify_x509_name_args(name)[1..] {
+                check_parameter(part)?;
+            }
+        }
 
         let config_path = vpn_data.get("config").map(PathBuf::from);
 
@@ -285,22 +317,26 @@ impl ConnectionConfig {
         })
     }
 
-    /// Build OpenVPN command line arguments
-    pub fn build_openvpn_args(&self, management_socket: &str) -> Vec<String> {
+    /// Build OpenVPN command line arguments. `profile` is the checked config
+    /// file, if the connection has one (`config_path`).
+    pub fn build_openvpn_args(
+        &self,
+        management_socket: &str,
+        profile: Option<&Profile>,
+    ) -> Vec<String> {
         let mut args = Vec::new();
 
-        if let Some(ref config_path) = self.config_path {
+        if let Some(profile) = profile {
             // .ovpn file mode: use --config. Files named in it (ca, cert, ...)
             // are usually relative to its folder, so run OpenVPN from there.
-            // Only for an absolute path: OpenVPN changes directory when it
-            // reads --cd, before it opens --config.
-            if let Some(dir) = config_path.parent().filter(|_| config_path.is_absolute()) {
+            let (dir, config) = match profile {
+                Profile::Trusted(path) => (path.parent(), path.to_string_lossy().to_string()),
+                Profile::Restricted { dir, .. } => (Some(dir.as_path()), "stdin".to_string()),
+            };
+            if let Some(dir) = dir {
                 args.extend(["--cd".to_string(), dir.to_string_lossy().to_string()]);
             }
-            args.extend([
-                "--config".to_string(),
-                config_path.to_string_lossy().to_string(),
-            ]);
+            args.extend(["--config".to_string(), config]);
         } else {
             // NM-imported mode: build from individual settings
             args.extend([
@@ -349,8 +385,12 @@ impl ConnectionConfig {
             "unix".to_string(),
             "--management-query-passwords".to_string(),
             "--management-hold".to_string(),
+            // Only a config file that nobody but root can change may run scripts
             "--script-security".to_string(),
-            "2".to_string(),
+            match profile {
+                Some(Profile::Trusted(_)) => "2".to_string(),
+                _ => "1".to_string(),
+            },
             // The SSO flow starts with placeholder credentials answered via the
             // management interface. Without this, OpenVPN refuses to start when
             // the profile has neither auth-user-pass nor a client certificate.
@@ -582,7 +622,8 @@ mod tests {
             nm_options: Vec::new(),
         };
 
-        let args = config.build_openvpn_args("/run/user/1000/openvpn-sso.sock");
+        let profile = Profile::Trusted("/etc/openvpn/client/test.ovpn".into());
+        let args = config.build_openvpn_args("/run/user/1000/openvpn-sso.sock", Some(&profile));
 
         assert_eq!(
             args[..4],
@@ -641,7 +682,7 @@ mod tests {
             ],
         };
 
-        let args = config.build_openvpn_args("/run/user/1000/openvpn-sso.sock");
+        let args = config.build_openvpn_args("/run/user/1000/openvpn-sso.sock", None);
 
         assert!(args.iter().any(|a| a == "--client"));
         assert!(!args.iter().any(|a| a == "--config"));
@@ -735,12 +776,31 @@ mod tests {
     }
 
     #[test]
-    fn build_openvpn_args_skips_cd_for_a_relative_config_path() {
-        let connection = connection_section("66666666-6666-6666-6666-666666666666", "Relative");
-        let vpn = vpn_section(&[("config", "client/x.ovpn")]);
-        let config = ConnectionConfig::from_nm_settings(&settings_with(connection, vpn)).unwrap();
-        let args = config.build_openvpn_args("/run/sock");
-        assert_eq!(args[..2], ["--config", "client/x.ovpn"]);
+    fn build_openvpn_args_passes_a_restricted_profile_on_stdin() {
+        let profile = Profile::Restricted {
+            dir: "/home/user/vpn".into(),
+            options: "client\n".to_string(),
+        };
+        let args = ConnectionConfig::default().build_openvpn_args("/run/sock", Some(&profile));
+        assert_eq!(args[..4], ["--cd", "/home/user/vpn", "--config", "stdin"]);
+        assert!(args.windows(2).any(|w| w == ["--script-security", "1"]));
+    }
+
+    #[test]
+    fn from_nm_settings_refuses_values_that_add_openvpn_options() {
+        for (key, value) in [
+            ("remote", "[a]:--plugin:/tmp/x.so"),
+            ("remote", "a.example.com,--plugin:/tmp/x.so"),
+            ("verify-x509-name", "name:--plugin"),
+            ("ta", "--plugin"),
+            ("proto", "--plugin"),
+            ("tls-crypt", "--config"),
+        ] {
+            let connection = connection_section("66666666-6666-6666-6666-666666666666", "Bad");
+            let vpn = vpn_section(&[("ca", "/x/ca.crt"), (key, value)]);
+            let result = ConnectionConfig::from_nm_settings(&settings_with(connection, vpn));
+            assert!(result.is_err(), "{key} = {value}");
+        }
     }
 
     #[test]

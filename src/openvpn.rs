@@ -20,6 +20,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 use crate::config::ConnectionConfig;
+use crate::profile::Profile;
 
 /// Events from the OpenVPN management interface
 #[derive(Debug, Clone)]
@@ -383,17 +384,24 @@ impl OpenVpnManager {
         // Clean up old socket if exists
         let _ = tokio::fs::remove_file(&self.socket_path).await;
 
+        let profile = self
+            .config
+            .config_path
+            .as_deref()
+            .map(Profile::load)
+            .transpose()?;
+
         // Build OpenVPN arguments
         let args = self
             .config
-            .build_openvpn_args(self.socket_path.to_str().unwrap());
+            .build_openvpn_args(self.socket_path.to_str().unwrap(), profile.as_ref());
 
         info!("Starting OpenVPN with args: {:?}", args);
 
         // Start OpenVPN process
         let mut child = Command::new("openvpn")
             .args(&args)
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -403,7 +411,14 @@ impl OpenVpnManager {
         info!("OpenVPN started with PID: {:?}", pid);
 
         self.output.follow(&mut child);
+        let stdin = child.stdin.take();
         self.process = Some(child);
+
+        // Closes stdin when done. If OpenVPN exits early instead of reading
+        // everything, waiting for the socket reports why.
+        if let (Some(mut stdin), Some(Profile::Restricted { options, .. })) = (stdin, profile) {
+            stdin.write_all(options.as_bytes()).await.ok();
+        }
 
         // Wait for management socket to be ready
         self.wait_for_socket().await?;
