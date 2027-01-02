@@ -5,6 +5,7 @@ mod config;
 mod dbus;
 mod oauth;
 mod openvpn;
+mod profile;
 
 use anyhow::Result;
 use tracing::info;

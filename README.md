@@ -155,6 +155,17 @@ sudo ./uninstall.sh
 
 A connection either points at an OpenVPN config file (`vpn.data` key `config`, as created by the Plasma import; OpenVPN runs from that file's folder, so relative `ca`/`cert`/`key` paths work), or carries the individual settings that `nmcli connection import` writes. From those the plugin uses `remote`, `port`, `proto-tcp`, `dev`, `dev-type`, `tap-dev`, `ca`, `cert`, `key`, `ta`, `ta-dir`, `tls-crypt`, `tls-crypt-v2`, `tls-cipher`, `tls-version-min`, `tls-version-max`, `cipher`, `data-ciphers`, `data-ciphers-fallback`, `auth`, `remote-cert-tls`, `ns-cert-type`, `verify-x509-name`, `crl-verify-file`, `crl-verify-dir`, `extra-certs`, `comp-lzo`, `compress`, `allow-compression`, `tunnel-mtu`, `fragment-size`, `mssfix`, `reneg-seconds`, `ping`, `ping-exit`, `ping-restart`, `connect-timeout`, `float`, `remote-random` and `username`. Other settings are ignored; for those, point the connection at the `.ovpn` file instead.
 
+### Config files and security
+
+OpenVPN runs as root, but any desktop user can create a VPN connection. So a config file can only use everything OpenVPN offers if nobody but root can change it: the file is in `/etc/openvpn`, and the file and all folders above it belong to root and aren't writable for others.
+
+From any other config file, such as one in your home folder, the plugin only takes the usual client options. It leaves out scripts (`up`, `down`, ...) and logs that. Options like `plugin` or `config` make the connection fail with a message that names the line. If you need them and trust the file, install it as root:
+
+```bash
+sudo install -Dm600 your-vpn-config.ovpn /etc/openvpn/your-vpn-config.ovpn
+nmcli connection modify "your-vpn-name" +vpn.data config=/etc/openvpn/your-vpn-config.ovpn
+```
+
 ### Which traffic uses the VPN
 
 NetworkManager sends all traffic through the VPN unless the connection says otherwise, for IPv4 and IPv6 separately. OpenVPN doesn't tell the plugin whether the server pushed `redirect-gateway`, so the connection's own settings decide, as with NetworkManager's OpenVPN plugin. To use the VPN only for the routes the server pushes:
