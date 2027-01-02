@@ -27,7 +27,12 @@ pub struct ConnectionConfig {
     pub port: Option<u16>,
     /// Optional protocol override (udp/tcp)
     pub protocol: Option<String>,
-    /// Username for initial auth (placeholder for SSO)
+    /// VPN account username (from vpn.data "username").
+    ///
+    /// Servers that bind their session token to the account name (e.g.
+    /// openvpn-auth-oauth2 replacing the username with the SSO identity)
+    /// reject the token at renegotiation unless the client sends that same
+    /// name. Without it, a placeholder is sent.
     pub username: Option<String>,
     /// Password for initial auth (placeholder for SSO)
     pub password: Option<String>,
@@ -287,7 +292,10 @@ impl ConnectionConfig {
                 }
             }
         }
-        let username = vpn_data.get("username").cloned();
+        let username = vpn_data
+            .get("username")
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty());
 
         // Get secrets section for password
         let vpn_secrets = get_string_dict(vpn, "secrets").unwrap_or_default();
@@ -567,6 +575,21 @@ mod tests {
             err.contains("Missing 'connection' settings section"),
             "unexpected error message: {err}"
         );
+    }
+
+    #[test]
+    fn from_nm_settings_trims_username_and_ignores_a_blank_one() {
+        for (value, expected) in [("  jdoe ", Some("jdoe".to_string())), ("   ", None)] {
+            let connection = connection_section("44444444-4444-4444-4444-444444444444", "Work");
+            let vpn = vpn_section(&[
+                ("config", "/etc/openvpn/client/test.ovpn"),
+                ("username", value),
+            ]);
+
+            let config =
+                ConnectionConfig::from_nm_settings(&settings_with(connection, vpn)).unwrap();
+            assert_eq!(config.username, expected);
+        }
     }
 
     #[test]

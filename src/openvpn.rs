@@ -581,7 +581,20 @@ impl OpenVpnManager {
                     // Answer with the configured credentials, or placeholders:
                     // the server replies with the web login (WEB_AUTH/OPEN_URL),
                     // which arrives as a separate message.
-                    let username = self.config.username.as_deref().unwrap_or("oauth");
+                    // OpenVPN sends the username again with the session token at
+                    // every renegotiation, so it must be the real account name
+                    // on servers that bind the token to it.
+                    if prompt.wants_username && self.config.username.is_none() {
+                        info!(
+                            "No username configured, sending placeholder \"{}\"",
+                            PLACEHOLDER_USERNAME
+                        );
+                    }
+                    let username = self
+                        .config
+                        .username
+                        .as_deref()
+                        .unwrap_or(PLACEHOLDER_USERNAME);
                     let password = self.config.password.as_deref().unwrap_or("oauth");
                     if prompt.wants_username {
                         writer
@@ -728,10 +741,11 @@ impl OpenVpnManager {
                 if let Some(reason) = reconnect_reason.as_deref().filter(|r| needs_new_login(r)) {
                     // Reconnecting would only resend the rejected credentials;
                     // the user has to log in again in the browser.
-                    return Err(anyhow!(
-                        "The server ended the VPN session ({}); connect again to log in",
-                        reason
-                    ));
+                    return Err(anyhow!(session_ended_message(
+                        reason,
+                        self.config.username.is_some(),
+                        &self.config.uuid,
+                    )));
                 }
                 writer.write_all(b"hold release\n").await?;
             } else if line.starts_with(">BYTECOUNT:") {
@@ -1004,6 +1018,32 @@ fn regex_escape(text: &str) -> String {
         escaped.push(c);
     }
     escaped
+}
+
+/// Username sent when the connection has none configured.
+const PLACEHOLDER_USERNAME: &str = "oauth";
+
+/// Error reported when the server rejects the session credentials on a
+/// running connection.
+///
+/// OpenVPN resends the username with the session token at every renegotiation
+/// (hourly by default). Servers that bind the token to the account name reject
+/// it when the username is the placeholder, so without a configured username
+/// that is the likely cause.
+fn session_ended_message(reason: &str, username_configured: bool, uuid: &str) -> String {
+    let mut message = format!(
+        "The server ended the VPN session ({}); connect again to log in",
+        reason
+    );
+    if !username_configured && reason.contains("auth-token") {
+        message.push_str(&format!(
+            ". No username is set for this connection. If the session keeps ending \
+             about an hour after connecting, set your VPN username: \
+             nmcli connection modify {} +vpn.data username=<your-username>",
+            uuid
+        ));
+    }
+    message
 }
 
 /// Whether OpenVPN restarted the connection because the server rejected our
@@ -1468,6 +1508,28 @@ mod tests {
         assert!(needs_new_login("auth-failure"));
         assert!(!needs_new_login("ping-restart"));
         assert!(!needs_new_login("connection-reset"));
+    }
+
+    // -- session_ended_message ----------------------------------------------
+
+    #[test]
+    fn session_ended_message_suggests_username_when_none_is_set() {
+        let msg = session_ended_message("auth-failure (auth-token)", false, "test-uuid");
+        assert!(msg.starts_with("The server ended the VPN session (auth-failure (auth-token))"));
+        assert!(msg.contains("nmcli connection modify test-uuid +vpn.data username="));
+    }
+
+    #[test]
+    fn session_ended_message_without_hint_when_username_is_set() {
+        assert_eq!(
+            session_ended_message("auth-failure (auth-token)", true, "test-uuid"),
+            "The server ended the VPN session (auth-failure (auth-token)); connect again to log in"
+        );
+    }
+
+    #[test]
+    fn session_ended_message_without_hint_for_other_failures() {
+        assert!(!session_ended_message("auth-failure", false, "test-uuid").contains("nmcli"));
     }
 
     // -- extract_open_url ---------------------------------------------------
